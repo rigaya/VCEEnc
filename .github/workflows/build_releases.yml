@@ -29,7 +29,7 @@ jobs:
       package_version: ${{ steps.meta.outputs.package_version }}
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
       with:
         ref: ${{ github.sha }}
         fetch-depth: 0
@@ -145,7 +145,7 @@ jobs:
     
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ needs.prepare.outputs.release_sha }}
           submodules: true
@@ -167,7 +167,7 @@ jobs:
           copy /y onnxruntime-directml\runtimes\win-x64\native\onnxruntime_providers_shared.dll ..\onnxruntime\lib\
 
       - name: Add msbuild to PATH
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@v3
         with:
           msbuild-architecture: ${{ matrix.arch }}
 
@@ -235,7 +235,7 @@ jobs:
           7z h -scrc* VCEEncC_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}.7z
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: VCEEncC_release_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}
           path: VCEEncC_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}.7z
@@ -268,7 +268,7 @@ jobs:
     steps:
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ needs.prepare.outputs.release_sha }}
           submodules: true
@@ -291,7 +291,7 @@ jobs:
           copy /y onnxruntime-directml\runtimes\win-x64\native\onnxruntime_providers_shared.dll ..\onnxruntime\lib\
 
       - name: Add msbuild to PATH
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@v3
         with:
           msbuild-architecture: ${{ matrix.platform }}
 
@@ -316,14 +316,14 @@ jobs:
           curl -o auo_setup.zip -L https://github.com/rigaya/auo_setup/releases/download/2.04/auo_setup_2.04_x64.zip
 
       - name: Download VCEEncC Win32
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         if: matrix.platform == 'Win32'
         with:
           name: VCEEncC_release_${{ needs.prepare.outputs.version_name }}_Win32
           path: .
 
       - name: Download VCEEncC x64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: VCEEncC_release_${{ needs.prepare.outputs.version_name }}_x64
           path: .
@@ -402,7 +402,7 @@ jobs:
           7z h -scrc* Aviutl2_VCEEnc_${{ needs.prepare.outputs.version_name }}_install.exe
 
       - name: Upload artifact Win32
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: matrix.platform == 'Win32'
         with:
           name: Aviutl_VCEEnc_${{ needs.prepare.outputs.version_name }}
@@ -410,7 +410,7 @@ jobs:
           retention-days: 30
 
       - name: Upload artifact x64
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: matrix.platform == 'x64'
         with:
           name: Aviutl2_VCEEnc_${{ needs.prepare.outputs.version_name }}_install
@@ -432,7 +432,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
 
