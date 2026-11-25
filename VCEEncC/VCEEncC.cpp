@@ -34,6 +34,9 @@
 #include <cassert>
 #include <signal.h>
 #include "rgy_version.h"
+#if ENABLE_PROBE_BUILD
+#include "rgy_probe_cli.h"
+#endif
 #include "rgy_codepage.h"
 #include "rgy_resource.h"
 #include "rgy_env.h"
@@ -682,6 +685,9 @@ int vce_run(VCEParam *pParams) {
 #include "rgy_delay_load_hook.h"
 
 int _tmain(int argc, TCHAR **argv) {
+#if ENABLE_PROBE_BUILD
+    if (!rgy_probe_cli_args(argc, argv)) return 1;
+#endif
 #if defined(_WIN32) || defined(_WIN64)
     _tsetlocale(LC_CTYPE, _T(".UTF8"));
 #else

@@ -153,4 +153,8 @@ const char *get_encoder_version();
 #define HW_TIMEBASE 10000000L //AMF_SECOND
 #endif // #if defined(WIN32) || defined(WIN64)
 
+#ifndef ENABLE_PROBE_BUILD
+#define ENABLE_PROBE_BUILD 0
+#endif
+
 #endif //##ifndef __RGY_VERSION_H__

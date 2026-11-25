@@ -12,3 +12,4 @@ option('libvship_include_dir', type: 'string', value: '', description: 'VshipAPI
 option('enable_vulkan', type: 'boolean', value: true, description: 'Enable Vulkan support (required on Linux)')
 option('enable_dtl', type: 'boolean', value: true, description: 'Enable dtl support')
 option('opencl_headers', type: 'string', value: '', description: 'Additional include path for OpenCL headers')
+option('vceenc_probe', type: 'boolean', value: false, description: '診断専用の実行ファイルをビルドする')
