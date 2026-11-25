@@ -679,6 +679,8 @@ int vce_run(VCEParam *pParams) {
     return run_encode_params(pParams) == RGY_ERR_NONE ? 0 : 1;
 }
 
+#include "rgy_delay_load_hook.h"
+
 int _tmain(int argc, TCHAR **argv) {
 #if defined(_WIN32) || defined(_WIN64)
     _tsetlocale(LC_CTYPE, _T(".UTF8"));
