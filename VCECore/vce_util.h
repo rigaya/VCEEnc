@@ -453,8 +453,6 @@ VideoInfo videooutputinfo(
     RGY_PICSTRUCT picstruct,
     const VideoVUIInfo& vui);
 
-int64_t rational_rescale(int64_t v, rgy_rational<int> from, rgy_rational<int> to);
-
 tstring AccelTypeToString(amf::AMF_ACCELERATION_TYPE accelType);
 
 #endif //#ifndef __VCE_UTIL_H__

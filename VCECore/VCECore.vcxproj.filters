@@ -650,9 +650,6 @@
     <ClInclude Include="rgy_delay_load_hook.h">
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>
-    <ClInclude Include="rgy_rescale.h">
-      <Filter>ヘッダー ファイル</Filter>
-    </ClInclude>
     <ClInclude Include="rgy_output.h">
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>

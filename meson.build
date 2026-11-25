@@ -586,6 +586,7 @@ include_dirs_list = [
   'AMF/amf/public/include/components',
   'VCECore',
   'tinyxml2',
+  'ttmath',
   'cppcodec',
   'clRNG/src/include',
 ]
