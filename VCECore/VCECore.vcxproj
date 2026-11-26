@@ -1089,6 +1089,8 @@
     <ClInclude Include="vce_pipeline.h" />
     <ClInclude Include="vce_util.h" />
     <ClInclude Include="vce_param.h" />
+    <ClInclude Include="rgy_probe_cli.h" />
+    <ClInclude Include="rgy_gpu_inventory.h" />
     <ClInclude Include="rgy_version.h" />
   </ItemGroup>
   <ItemGroup>
