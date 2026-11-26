@@ -32,6 +32,9 @@
 #include <utility>
 
 #include "rgy_version.h"
+#if ENABLE_PROBE_BUILD
+#include "rgy_probe_cli.h"
+#endif
 #include "rgy_err.h"
 #include "rgy_util.h"
 #include "rgy_log.h"
@@ -65,6 +68,10 @@ public:
     VCEDeviceVA *va() { return m_va.get(); }
 #endif
     VCEBackend backend() const { return m_backend; }
+#if ENABLE_PROBE_BUILD
+    rgy_probe::Json probeIdentity();
+    rgy_probe::Json probeEncoderCapsFailure(RGY_CODEC codec) const;
+#endif
 
     amf::AMFCapsPtr getEncCaps(RGY_CODEC codec, bool for10bit);
     amf::AMFCapsPtr getEncCapsWithInit(AMF_RESULT& initRes, RGY_CODEC codec, bool for10bit);
@@ -102,6 +109,12 @@ public:
 
     static const wchar_t *CAP_10BITDEPTH;
 protected:
+#if (ENABLE_PROBE_BUILD || ENABLE_VAAPI) && ENABLE_VULKAN
+    std::string vulkanPciBusId();
+#endif
+#if ENABLE_PROBE_BUILD
+    std::map<RGY_CODEC, rgy_probe::Json> m_probeEncoderCapsFailures;
+#endif
     amf::AMFCapsPtr getEncCapsImpl(AMF_RESULT& initRes, RGY_CODEC codec, bool for10bit, bool useInit);
     RGY_ERR initOpenCLContext(const int deviceId, const bool interopD3d9, const bool interopD3d11, const bool enableVppPerfMonitor, const int openCLBuildThreads, const tstring& clPerfDumpDir, const double clPerfTimelineSec = 0.0);
     std::pair<std::shared_ptr<RGYOpenCLPlatform>, int> selectOpenCLDeviceAMF(RGYOpenCL& cl, const int deviceId, const bool interopD3d9, const bool interopD3d11);

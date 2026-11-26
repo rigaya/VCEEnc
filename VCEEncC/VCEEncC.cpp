@@ -36,6 +36,7 @@
 #include "rgy_version.h"
 #if ENABLE_PROBE_BUILD
 #include "rgy_probe_cli.h"
+#include "rgy_rev.h"
 #endif
 #include "rgy_codepage.h"
 #include "rgy_resource.h"
@@ -684,9 +685,10 @@ int vce_run(VCEParam *pParams) {
 
 #include "rgy_delay_load_hook.h"
 
-int _tmain(int argc, TCHAR **argv) {
 #if ENABLE_PROBE_BUILD
-    if (!rgy_probe_cli_args(argc, argv)) return 1;
+static int vce_cli_main(int argc, TCHAR **argv) {
+#else
+int _tmain(int argc, TCHAR **argv) {
 #endif
 #if defined(_WIN32) || defined(_WIN64)
     _tsetlocale(LC_CTYPE, _T(".UTF8"));
@@ -862,6 +864,16 @@ int _tmain(int argc, TCHAR **argv) {
     if (parse_cmd(&prm, (int)argvCopy.size()-1, argvCopy.data())) {
         return 1;
     }
+#if ENABLE_PROBE_BUILD
+    const auto backend = rgy_probe::utf8(get_chr_from_value(list_vce_backend, (int)prm.backend));
+    rgy_probe::set_backends(backend.c_str(), nullptr);
+    switch (prm.codec) {
+    case RGY_CODEC_H264: rgy_probe::set_codec("h264"); break;
+    case RGY_CODEC_HEVC: rgy_probe::set_codec("hevc"); break;
+    case RGY_CODEC_AV1: rgy_probe::set_codec("av1"); break;
+    default: break;
+    }
+#endif
 
     // 標準入力や Windows 名前付きパイプに rgy_path_is_same を呼ばない。
     // equivalent() が待機中のパイプへ接続し、インスタンスを消費するため。
@@ -880,9 +892,45 @@ int _tmain(int argc, TCHAR **argv) {
         return processMonitorRGYDeviceUsage(prm.deviceID);
     }
 
+#if ENABLE_PROBE_BUILD
+    const auto status = run_encode_params(&prm);
+    rgy_probe::finish_report(status);
+    if (status != RGY_ERR_NONE) {
+#else
     if (vce_run(&prm)) {
+#endif
         fprintf(stderr, "Finished with error in VCEEncC.\n");
         return 1;
     }
     return 0;
 }
+
+#if ENABLE_PROBE_BUILD
+static int vce_probe_devices(const char *backend) {
+    VCECore core;
+    std::vector<std::unique_ptr<VCEDevice>> devList;
+    const auto status = core.probeDeviceList(std::strcmp(backend, "vaapi") == 0 ? VCEBackend::VAAPI : VCEBackend::AMF, devList);
+    auto devices = rgy_probe::Json::array();
+    for (auto& dev : devList) {
+        auto device = dev->probeIdentity();
+        device["name"] = rgy_probe::utf8(dev->name().c_str());
+        devices.push_back(std::move(device));
+    }
+    auto failure = status == RGY_ERR_NONE ? rgy_probe::Json(nullptr) : rgy_probe::get_failure();
+    if (status != RGY_ERR_NONE && failure.is_null()) {
+        failure = rgy_probe::failure("device_not_visible", nullptr, static_cast<int>(status), rgy_probe::utf8(get_err_mes(status)));
+    }
+    rgy_probe::finish_list(std::move(devices), std::move(failure));
+    return status == RGY_ERR_NONE ? 0 : 1;
+}
+
+int _tmain(int argc, TCHAR **argv) {
+    return rgy_probe_main(argc, argv, "VCEEnc", VER_STR_FILEVERSION, ENCODER_REV, "amf",
+#if ENABLE_VAAPI
+        { "amf", "vaapi" },
+#else
+        { "amf" },
+#endif
+        nullptr, vce_probe_devices, vce_cli_main, "auto");
+}
+#endif

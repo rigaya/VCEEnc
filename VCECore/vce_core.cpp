@@ -3621,6 +3621,9 @@ RGY_ERR VCECore::AddFilterOpenCL(std::vector<std::unique_ptr<RGYFilter>>&clfilte
 }
 
 RGY_ERR VCECore::initEncoder(VCEParam *prm) {
+#if ENABLE_PROBE_BUILD
+    rgy_probe::event("encoder_init");
+#endif
 #if ENABLE_VAAPI
     if (m_backend == VCEBackend::VAAPI && prm->common.metric.enabled()) {
         PrintMes(RGY_LOG_ERROR, _T("Video quality metrics (%s) are not supported with --backend vaapi.\n"), prm->common.metric.enabled_metric().c_str());
@@ -3699,6 +3702,10 @@ RGY_ERR VCECore::initEncoder(VCEParam *prm) {
     }
     const amf::AMF_SURFACE_FORMAT formatIn = csp_rgy_to_enc(m_encCSP);
     if (AMF_OK != (res = m_pFactory->CreateComponent(m_dev->context(), codec_rgy_to_enc(prm->codec), &m_pEncoder))) {
+#if ENABLE_PROBE_BUILD
+        rgy_probe::remember_failure(rgy_probe::failure(res == AMF_CODEC_NOT_SUPPORTED ? "unsupported_codec" : "encoder_init_failed",
+            "AMFFactory::CreateComponent", static_cast<int>(res), rgy_probe::utf8(AMFRetString(res))));
+#endif
         PrintMes(RGY_LOG_ERROR, _T("Failed to AMFCreateComponent: %s.\n"), AMFRetString(res));
         return err_to_rgy(res);
     }
@@ -4299,6 +4306,10 @@ RGY_ERR VCECore::initEncoder(VCEParam *prm) {
     PrintMes(RGY_LOG_DEBUG, _T("pushed dynamic params.\n"));
 
     if (AMF_OK != (res = m_pEncoder->Init(formatIn, m_encWidth, m_encHeight))) {
+#if ENABLE_PROBE_BUILD
+        rgy_probe::remember_failure(rgy_probe::failure(res == AMF_CODEC_NOT_SUPPORTED ? "unsupported_codec" : "encoder_init_failed",
+            "AMFComponent::Init", static_cast<int>(res), rgy_probe::utf8(AMFRetString(res))));
+#endif
         PrintMes(RGY_LOG_ERROR, _T("Failed to initalize encoder: %s.\n"), AMFRetString(res));
         return err_to_rgy(res);
     }
@@ -4416,6 +4427,10 @@ RGY_ERR VCECore::checkGPUListByEncoder(std::vector<std::unique_ptr<VCEDevice>> &
     const auto formatIn = csp_rgy_to_enc(encCsp);
     const auto formatOut = formatIn;
     int highBitDepthSupportCount = 0;
+#if ENABLE_PROBE_BUILD
+    rgy_probe::Json capsFailure;
+    const bool singleCandidate = gpuList.size() == 1;
+#endif
     //エンコーダの対応をチェック
     tstring message; //GPUチェックのメッセージ
     for (auto gpu = gpuList.begin(); gpu != gpuList.end(); ) {
@@ -4425,6 +4440,14 @@ RGY_ERR VCECore::checkGPUListByEncoder(std::vector<std::unique_ptr<VCEDevice>> &
             //コーデックのチェック
             amf::AMFCapsPtr encoderCaps = (*gpu)->getEncCaps(prm->codec);
             if (encoderCaps == nullptr) {
+#if ENABLE_PROBE_BUILD
+                if (singleCandidate) {
+                    rgy_probe::set_device((*gpu)->probeIdentity());
+                }
+                if (capsFailure.is_null()) {
+                    capsFailure = (*gpu)->probeEncoderCapsFailure(prm->codec);
+                }
+#endif
                 message += strsprintf(_T("GPU #%d (%s) does not support %s encoding.\n"),
                     (*gpu)->id(), (*gpu)->name().c_str(), CodecToStr(prm->codec).c_str());
                 gpu = gpuList.erase(gpu);
@@ -4634,6 +4657,12 @@ RGY_ERR VCECore::checkGPUListByEncoder(std::vector<std::unique_ptr<VCEDevice>> &
 
     PrintMes((gpuList.size() == 0) ? RGY_LOG_ERROR : RGY_LOG_DEBUG, _T("%s\n"), message.c_str());
     if (gpuList.size() == 0) {
+#if ENABLE_PROBE_BUILD
+        if (!capsFailure.is_null()) {
+            rgy_probe::clear_failure();
+            rgy_probe::remember_failure(std::move(capsFailure));
+        }
+#endif
         return RGY_ERR_UNSUPPORTED;
     }
     if (gpuList.size() == 1) {
@@ -4806,6 +4835,9 @@ RGY_ERR VCECore::initDevice(std::vector<std::unique_ptr<VCEDevice>> &gpuList, in
     }
     PrintMes(RGY_LOG_DEBUG, _T("InitDevice: device #%d (%s) selected.\n"), (*gpu)->id(), (*gpu)->name().c_str());
     m_dev = std::move(*gpu);
+#if ENABLE_PROBE_BUILD
+    rgy_probe::set_device(m_dev->probeIdentity());
+#endif
     if (m_deviceUsage) {
         m_deviceUsage->startProcessMonitor(m_dev->id());
         // 登録を解除するプロセスを起動
@@ -5191,6 +5223,9 @@ std::vector<std::unique_ptr<VCEDevice>> VCECore::createDeviceList(bool interopD3
 #if ENABLE_VAAPI
 std::vector<std::unique_ptr<VCEDevice>> VCECore::createDeviceListVA(bool enableOpenCL, bool enableVppPerfMonitor, int openCLBuildThreads,
     int targetDeviceId, const tstring& clPerfDumpDir, double clPerfTimelineSec) {
+#if ENABLE_PROBE_BUILD
+    rgy_probe::event("enumerate");
+#endif
     std::vector<std::unique_ptr<VCEDevice>> devices;
     for (const auto& info : enumerateVADevices(VCE_VA_VENDOR_ID_AMD, 0, m_pLog.get(), nullptr, m_vaPciBusIds)) {
         if (targetDeviceId >= 0 && info.id != targetDeviceId) continue;
@@ -5204,10 +5239,33 @@ std::vector<std::unique_ptr<VCEDevice>> VCECore::createDeviceListVA(bool enableO
 }
 #endif
 
+#if ENABLE_PROBE_BUILD
+RGY_ERR VCECore::probeDeviceList(VCEBackend backend, std::vector<std::unique_ptr<VCEDevice>>& devices) {
+    VCEParam prm;
+    prm.backend = backend;
+    auto status = initLogLevel(prm.ctrl.loglevel);
+    if (status != RGY_ERR_NONE) {
+        return status;
+    }
+    status = initBackend(&prm);
+    if (status != RGY_ERR_NONE) {
+        return status;
+    }
+    // 番号合わせ用のAMF照会で失敗しても、選択されたバックエンドの列挙を続ける。
+    rgy_probe::clear_failure();
+    devices = createDeviceList(prm.interopD3d9, prm.interopD3d11, prm.ctrl.enableVulkan,
+        false, false, false, 0);
+    return devices.empty() ? RGY_ERR_DEVICE_NOT_FOUND : RGY_ERR_NONE;
+}
+#endif
+
 RGY_ERR VCECore::initBackend(VCEParam *prm) {
     m_amfProbeDevices.clear();
 #if !ENABLE_VAAPI
     if (prm->backend == VCEBackend::VAAPI) {
+#if ENABLE_PROBE_BUILD
+        rgy_probe::remember_failure(rgy_probe::failure("backend_not_built"));
+#endif
         PrintMes(RGY_LOG_ERROR, _T("VA-API is not available in this build.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
@@ -5312,7 +5370,8 @@ RGY_ERR VCECore::init(VCEParam *prm) {
     // VCE関連の初期化前にカウンターを起動しないと、COM周りのエラーで正常に取得できなくなる場合がある
     // そのため、AMF関係の初期化前にperf counterを初期化する
     m_pPerfMonitor = std::make_unique<CPerfMonitor>();
-#if ENABLE_PERF_COUNTER
+#if ENABLE_PERF_COUNTER && !ENABLE_PROBE_BUILD
+    // 診断では初期化に失敗してもすぐに結果を返せるよう、カウンターのスレッドを起動しない。
     if (prm->ctrl.parallelEnc.isChild()) {
         // 子スレッドの場合はパフォーマンスカウンタは親と共有するので初期化不要
         m_pPerfMonitor->setCounter(prm->ctrl.parallelEnc.sendData->perfCounter);
@@ -5325,6 +5384,10 @@ RGY_ERR VCECore::init(VCEParam *prm) {
     if (ret != RGY_ERR_NONE) {
         return ret;
     }
+#if ENABLE_PROBE_BUILD
+    rgy_probe::clear_failure();
+    rgy_probe::set_backend_used(m_backend == VCEBackend::VAAPI ? "vaapi" : "amf");
+#endif
 
     DeviceCodecCsp HWDecCodecCsp;
     std::shared_ptr<RGYDeviceInfoCache> deviceInfoCache;
@@ -5379,7 +5442,11 @@ RGY_ERR VCECore::init(VCEParam *prm) {
             : createDeviceList(prm->interopD3d9, prm->interopD3d11, prm->ctrl.enableVulkan, prm->ctrl.enableOpenCL, prm->vpp.checkPerformance, prm->enableAV1HWDec, prm->ctrl.parallelEnc.isParent() ? 1 : prm->ctrl.openclBuildThreads, -1, prm->ctrl.clPerfDumpDir, prm->ctrl.clPerfTimelineSec);
         if (allDevs.size() == 0) {
             PrintMes(RGY_LOG_ERROR, _T("Could not find device to run VCE."));
+#if ENABLE_PROBE_BUILD
+            return RGY_ERR_DEVICE_NOT_FOUND;
+#else
             return ret;
+#endif
         }
         HWDecCodecCsp = getHWDecCodecCsp(prm->ctrl.skipHWDecodeCheck, allDevs);
         {
@@ -5401,7 +5468,11 @@ RGY_ERR VCECore::init(VCEParam *prm) {
             }
             if (devList.size() == 0) {
                 PrintMes(RGY_LOG_ERROR, _T("Could not find device to run VCE."));
+#if ENABLE_PROBE_BUILD
+                return RGY_ERR_DEVICE_NOT_FOUND;
+#else
                 return ret;
+#endif
             }
         } else {
             devList = std::move(allDevs);
@@ -5426,7 +5497,11 @@ RGY_ERR VCECore::init(VCEParam *prm) {
             prm->deviceID, prm->ctrl.clPerfDumpDir, prm->ctrl.clPerfTimelineSec);
         if (devList.empty()) {
             PrintMes(RGY_LOG_ERROR, _T("Could not find device to run VCE.\n"));
+#if ENABLE_PROBE_BUILD
+            return RGY_ERR_DEVICE_NOT_FOUND;
+#else
             return RGY_ERR_NOT_FOUND;
+#endif
         }
         HWDecCodecCsp = getHWDecCodecCsp(prm->ctrl.skipHWDecodeCheck, devList);
     }
@@ -5599,6 +5674,11 @@ RGY_ERR VCECore::init(VCEParam *prm) {
         }
     }
 
+#if ENABLE_PROBE_BUILD
+    // 列挙中に開けなかった別のGPUの失敗は、選択したGPUの結果に引き継がない。
+    rgy_probe::clear_failure();
+#endif
+
     // 並列動作の子は読み込みが終了したらすぐに並列動作を呼び出し
     // ただし、親-子間のデータやり取りを少し遅らせる場合(delayChildSync)は親と同じタイミングで処理する
     if (prm->ctrl.parallelEnc.isChild() && !prm->ctrl.parallelEnc.delayChildSync) {
@@ -5739,6 +5819,9 @@ RGY_ERR VCECore::run_decode() {
 
 
 RGY_ERR VCECore::run2() {
+#if ENABLE_PROBE_BUILD
+    rgy_probe::event("encode");
+#endif
     PrintMes(RGY_LOG_DEBUG, _T("Encode Thread: RunEncode2...\n"));
     if (m_pipelineTasks.size() == 0) {
         PrintMes(RGY_LOG_DEBUG, _T("Failed to create pipeline: size = 0.\n"));
@@ -5865,6 +5948,9 @@ RGY_ERR VCECore::run2() {
     }
     // flush
     if (err == RGY_ERR_MORE_BITSTREAM) { // 読み込みの完了を示すフラグ
+#if ENABLE_PROBE_BUILD
+        rgy_probe::event("drain");
+#endif
         err = RGY_ERR_NONE;
         for (auto& task : m_pipelineTasks) {
             task->setOutputMaxQueueSize(0); //flushのため

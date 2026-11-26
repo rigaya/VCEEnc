@@ -206,7 +206,14 @@ void VCEAMF::Terminate() {
 }
 
 RGY_ERR VCEAMF::initAMFFactory(int deviceId) {
+#if ENABLE_PROBE_BUILD
+    rgy_probe::event("load_library");
+#endif
     const char *overridePath = std::getenv("VCEENC_AMF_DLL_OVERRIDE");
+#if ENABLE_PROBE_BUILD && defined(_WIN32)
+    DWORD driverStoreLoadError = ERROR_SUCCESS;
+    tstring driverStoreModule;
+#endif
     if (overridePath != nullptr && overridePath[0] != '\0') {
 #if defined(_WIN32) || defined(_WIN64)
         const auto overridePathT = char_to_tstring(overridePath);
@@ -227,6 +234,13 @@ RGY_ERR VCEAMF::initAMFFactory(int deviceId) {
         m_dll = std::unique_ptr<std::remove_pointer_t<HMODULE>, module_deleter>(
             LoadLibraryEx(amfDllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH));
         if (!m_dll) {
+#if ENABLE_PROBE_BUILD
+            const auto code = GetLastError();
+            if (amfDllPath != AMF_DLL_NAME) {
+                driverStoreLoadError = code;
+                driverStoreModule = amfDllPath;
+            }
+#endif
             // フォールバック: 通常の検索パス
             m_dll = std::unique_ptr<std::remove_pointer_t<HMODULE>, module_deleter>(RGY_LOAD_LIBRARY(wstring_to_tstring(AMF_DLL_NAME).c_str()));
         }
@@ -236,6 +250,31 @@ RGY_ERR VCEAMF::initAMFFactory(int deviceId) {
 #endif
     }
     if (!m_dll) {
+#if ENABLE_PROBE_BUILD
+#if defined(_WIN32)
+        auto code = GetLastError();
+        const bool overridden = overridePath && *overridePath;
+        const TCHAR *api = overridden ? _T("LoadLibraryEx") : _T("LoadLibrary");
+        auto module = overridden ? char_to_tstring(overridePath) : wstring_to_tstring(AMF_DLL_NAME);
+        bool exists = rgy_file_exists(module) || SearchPath(nullptr, module.c_str(), nullptr, 0, nullptr, nullptr) != 0;
+        // DriverStoreの実ファイルが読めない場合は、依存DLLの欠落もあり得る。
+        if (!exists && !driverStoreModule.empty()) {
+            code = driverStoreLoadError;
+            module = std::move(driverStoreModule);
+            api = _T("LoadLibraryEx");
+            exists = true;
+        }
+        const bool missing = !exists && (code == ERROR_MOD_NOT_FOUND || code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND);
+        rgy_probe::remember_failure(rgy_probe::failure(missing ? "library_missing" : "library_load_failed",
+            rgy_probe::utf8(api), code, nullptr, rgy_probe::utf8(module.c_str())));
+#else
+        const auto *error = dlerror();
+        const auto module = overridePath && *overridePath ? overridePath : rgy_probe::utf8(wstring_to_tstring(AMF_DLL_NAME).c_str());
+        const bool missing = error && std::string_view(error).find(module + ": cannot open shared object file: No such file or directory") == 0;
+        rgy_probe::remember_failure(rgy_probe::failure(missing ? "library_missing" : "library_load_failed",
+            "dlopen", nullptr, error ? rgy_probe::Json(error) : rgy_probe::Json(nullptr), module));
+#endif
+#endif
         if (overridePath != nullptr && overridePath[0] != '\0') {
             PrintMes(RGY_LOG_ERROR, _T("Failed to load AMF runtime override: %s.\n"), char_to_tstring(overridePath).c_str());
         } else {
@@ -243,23 +282,54 @@ RGY_ERR VCEAMF::initAMFFactory(int deviceId) {
         }
         return RGY_ERR_NOT_FOUND;
     }
+#if ENABLE_PROBE_BUILD
+    const auto recordMissingSymbol = [overridePath](const char *symbol) {
+#if defined(_WIN32)
+        const auto code = GetLastError();
+#else
+        const auto *error = dlerror();
+#endif
+        const auto module = overridePath && *overridePath ? overridePath : rgy_probe::utf8(wstring_to_tstring(AMF_DLL_NAME).c_str());
+        rgy_probe::remember_failure(rgy_probe::failure("symbol_missing",
+#if defined(_WIN32)
+            "GetProcAddress", code, nullptr,
+#else
+            "dlsym", nullptr, error ? rgy_probe::Json(error) : rgy_probe::Json(nullptr),
+#endif
+            module, symbol));
+    };
+#endif
     AMFInit_Fn initFun = (AMFInit_Fn)RGY_GET_PROC_ADDRESS(m_dll.get(), AMF_INIT_FUNCTION_NAME);
     if (initFun == NULL) {
+#if ENABLE_PROBE_BUILD
+        recordMissingSymbol(AMF_INIT_FUNCTION_NAME);
+#endif
         PrintMes(RGY_LOG_ERROR, _T("Failed to load %s.\n"), AMF_INIT_FUNCTION_NAME);
         return RGY_ERR_NOT_FOUND;
     }
     AMF_RESULT res = initFun(AMF_FULL_VERSION, &m_pFactory);
     if (res != AMF_OK) {
+#if ENABLE_PROBE_BUILD
+        rgy_probe::remember_failure(rgy_probe::failure(res == AMF_NO_DEVICE ? "device_not_visible" : "library_load_failed",
+            AMF_INIT_FUNCTION_NAME, static_cast<int>(res), rgy_probe::utf8(AMFRetString(res))));
+#endif
         PrintMes(RGY_LOG_ERROR, _T("Failed AMFInit: %s.\n"), AMFRetString(res));
         return err_to_rgy(res);
     }
     AMFQueryVersion_Fn versionFun = (AMFQueryVersion_Fn)RGY_GET_PROC_ADDRESS(m_dll.get(), AMF_QUERY_VERSION_FUNCTION_NAME);
     if (versionFun == NULL) {
+#if ENABLE_PROBE_BUILD
+        recordMissingSymbol(AMF_QUERY_VERSION_FUNCTION_NAME);
+#endif
         PrintMes(RGY_LOG_ERROR, _T("Failed to load %s.\n"), AMF_QUERY_VERSION_FUNCTION_NAME);
         return RGY_ERR_NOT_FOUND;
     }
     res = versionFun(&m_AMFRuntimeVersion);
     if (res != AMF_OK) {
+#if ENABLE_PROBE_BUILD
+        rgy_probe::remember_failure(rgy_probe::failure("library_load_failed", AMF_QUERY_VERSION_FUNCTION_NAME,
+            static_cast<int>(res), rgy_probe::utf8(AMFRetString(res))));
+#endif
         return err_to_rgy(res);
     }
     m_pFactory->GetTrace(&m_pTrace);
@@ -284,6 +354,9 @@ RGY_ERR VCEAMF::initTracer(int log_level) {
 }
 
 std::vector<std::unique_ptr<VCEDevice>> VCEAMF::createDeviceList(bool interopD3d9, bool interopD3d11, RGYParamInitVulkan interopVulkan, bool enableOpenCL, bool enableVppPerfMonitor, bool enableAV1HWDec, int openCLBuildThreads, int targetDeviceId, const tstring& clPerfDumpDir, const double clPerfTimelineSec) {
+#if ENABLE_PROBE_BUILD
+    rgy_probe::event("enumerate");
+#endif
     std::vector<std::unique_ptr<VCEDevice>> devs;
     int adapterCount = 0;
 #if ENABLE_D3D11

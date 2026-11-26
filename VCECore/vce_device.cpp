@@ -111,13 +111,10 @@ VCEDevice::VCEDevice(shared_ptr<RGYLog> &log, amf::AMFFactory *factory, amf::AMF
 VCEDevice::~VCEDevice() {
 }
 
-#if ENABLE_VAAPI
-std::string VCEDevice::pciBusId() {
-    if (m_backend == VCEBackend::VAAPI) {
-        return m_va ? m_va->info().pciBusId : std::string();
-    }
-#if ENABLE_VULKAN && defined(VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)
-    if (m_vk.GetPhysicalDevice() != VK_NULL_HANDLE) {
+#if (ENABLE_PROBE_BUILD || ENABLE_VAAPI) && ENABLE_VULKAN
+std::string VCEDevice::vulkanPciBusId() {
+#ifdef VK_EXT_PCI_BUS_INFO_EXTENSION_NAME
+    if (m_vk.GetPhysicalDevice() != VK_NULL_HANDLE && m_vk.GetVulkan()->vkGetPhysicalDeviceProperties2) {
         uint32_t count = 0;
         auto *vk = m_vk.GetVulkan();
         if (vk->vkEnumerateDeviceExtensionProperties(m_vk.GetPhysicalDevice(), nullptr, &count, nullptr) == VK_SUCCESS) {
@@ -135,6 +132,54 @@ std::string VCEDevice::pciBusId() {
                 return id;
             }
         }
+    }
+#endif
+    return {};
+}
+#endif
+
+#if ENABLE_PROBE_BUILD
+rgy_probe::Json VCEDevice::probeEncoderCapsFailure(RGY_CODEC codec) const {
+    const auto it = m_probeEncoderCapsFailures.find(codec);
+    return it == m_probeEncoderCapsFailures.end() ? rgy_probe::Json(nullptr) : it->second;
+}
+
+rgy_probe::Json VCEDevice::probeIdentity() {
+    rgy_probe::Json device = {
+        {"encoder_device_index", m_id}, {"pci_bdf", nullptr}, {"luid", nullptr}, {"drm_render_node", nullptr}
+    };
+#if ENABLE_VAAPI
+    if (m_backend == VCEBackend::VAAPI && m_va) {
+        const auto fd = m_va->fd();
+        device["pci_bdf"] = rgy_probe::pci_bdf_from_drm_fd(fd);
+        device["drm_render_node"] = rgy_probe::drm_render_node_from_fd(fd);
+        return device;
+    }
+#endif
+#if ENABLE_D3D11
+    if (m_dx11.isValid()) {
+        const auto luid = m_dx11.getLUID();
+        device["luid"] = rgy_probe::luid_string(luid);
+        device["pci_bdf"] = rgy_probe::pci_bdf_from_luid(luid);
+    }
+#elif ENABLE_VULKAN
+    const auto bdf = vulkanPciBusId();
+    if (!bdf.empty()) {
+        device["pci_bdf"] = bdf;
+    }
+#endif
+    return device;
+}
+#endif
+
+#if ENABLE_VAAPI
+std::string VCEDevice::pciBusId() {
+    if (m_backend == VCEBackend::VAAPI) {
+        return m_va ? m_va->info().pciBusId : std::string();
+    }
+#if ENABLE_VULKAN
+    if (auto bdf = vulkanPciBusId(); !bdf.empty()) {
+        return bdf;
     }
 #endif
     // Vulkan で PCI ID が得られない環境では、選択済み OpenCL デバイスの ID を使う。
@@ -176,8 +221,15 @@ std::map<int, std::string> probeAMFDevicePciBusIds() {
 #endif
 
 RGY_ERR VCEDevice::CreateContext() {
+#if ENABLE_PROBE_BUILD
+    rgy_probe::event("session_open");
+#endif
     auto res = m_factory->CreateContext(&m_context);
     if (res != AMF_OK) {
+#if ENABLE_PROBE_BUILD
+        rgy_probe::remember_failure(rgy_probe::failure("session_open_failed", "AMFFactory::CreateContext",
+            static_cast<int>(res), rgy_probe::utf8(AMFRetString(res))));
+#endif
         PrintMes(RGY_LOG_ERROR, _T("Failed to CreateContext(): %s.\n"), get_err_mes(err_to_rgy(res)));
         return err_to_rgy(res);
     }
@@ -214,6 +266,9 @@ RGY_ERR VCEDevice::init(const int deviceId, const bool interopD3d9, const bool i
             }
             const auto vulkanDeviceId = deviceId;
             PrintMes(RGY_LOG_DEBUG, _T("Initializing Vulkan context for adapter #%d (requested device #%d).\n"), vulkanDeviceId, deviceId);
+#if ENABLE_PROBE_BUILD
+            rgy_probe::event("open_device");
+#endif
             auto err = m_vk.Init(vulkanDeviceId, {}, deviceExtensions, m_log, false, m_context);
             if (err != RGY_ERR_NONE) {
                 PrintMes(RGY_LOG_ERROR, _T("Failed to get vulkan device.\n"));
@@ -228,9 +283,16 @@ RGY_ERR VCEDevice::init(const int deviceId, const bool interopD3d9, const bool i
                 PrintMes(RGY_LOG_DEBUG, _T("Skipping non-AMD Vulkan adapter #%d.\n"), vulkanDeviceId);
                 return RGY_ERR_DEVICE_NOT_FOUND;
             }
+#if ENABLE_PROBE_BUILD
+            rgy_probe::event("session_open");
+#endif
             amferr = amf::AMFContext1Ptr(m_context)->InitVulkan(m_vk.GetAMFDevice());
         }
         if (amferr != AMF_OK) {
+#if ENABLE_PROBE_BUILD
+            rgy_probe::remember_failure(rgy_probe::failure("session_open_failed", "AMFContext1::InitVulkan",
+                static_cast<int>(amferr), rgy_probe::utf8(AMFRetString(amferr))));
+#endif
             PrintMes(RGY_LOG_ERROR, _T("Failed to init AMF context by vulkan.\n"));
             return err_to_rgy(amferr);
         }
@@ -255,6 +317,9 @@ RGY_ERR VCEDevice::init(const int deviceId, const bool interopD3d9, const bool i
 #endif //#if ENABLE_D3D9
 #if ENABLE_D3D11
     if (interopD3d11 || !interopD3d9) {
+#if ENABLE_PROBE_BUILD
+        rgy_probe::event("open_device");
+#endif
         auto err = m_dx11.Init(deviceId, m_log);
         if (err != RGY_ERR_NONE) {
             PrintMes(RGY_LOG_ERROR, _T("Failed to get directX11 device.\n"));
@@ -262,8 +327,15 @@ RGY_ERR VCEDevice::init(const int deviceId, const bool interopD3d9, const bool i
         }
         PrintMes(RGY_LOG_DEBUG, _T("dx11.Init() Success.\n"));
 
+#if ENABLE_PROBE_BUILD
+        rgy_probe::event("session_open");
+#endif
         auto amferr = m_context->InitDX11(m_dx11.GetDevice());
         if (amferr != AMF_OK) {
+#if ENABLE_PROBE_BUILD
+            rgy_probe::remember_failure(rgy_probe::failure("session_open_failed", "AMFContext::InitDX11",
+                static_cast<int>(amferr), rgy_probe::utf8(AMFRetString(amferr))));
+#endif
             PrintMes(RGY_LOG_ERROR, _T("Failed to init AMF context by directX11.\n"));
             return err_to_rgy(amferr);
         }
@@ -300,6 +372,9 @@ RGY_ERR VCEDevice::initVA(const VCEVADeviceInfo& info, const bool enableOpenCL, 
     m_id = info.id;
     m_devName = info.name;
     m_va = std::make_unique<VCEDeviceVA>();
+#if ENABLE_PROBE_BUILD
+    rgy_probe::event("open_device");
+#endif
     const auto openStatus = m_va->open(info, m_log);
     if (openStatus != RGY_ERR_NONE) {
         return openStatus;
@@ -530,6 +605,14 @@ void VCEDevice::getAllCaps() {
 
 amf::AMFCapsPtr VCEDevice::getEncCapsImpl(AMF_RESULT& initRes, RGY_CODEC codec, bool for10bit, bool useInit) {
     if (m_backend == VCEBackend::VAAPI) return nullptr;
+#if ENABLE_PROBE_BUILD
+    rgy_probe::event("encoder_init");
+    const auto saveFailure = [this, codec](const char *api, AMF_RESULT error) {
+        const bool unsupported = error == AMF_CODEC_NOT_SUPPORTED || error == AMF_NOT_SUPPORTED;
+        m_probeEncoderCapsFailures[codec] = rgy_probe::failure(unsupported ? "unsupported_codec" : "encoder_init_failed",
+            api, static_cast<int>(error), rgy_probe::utf8(AMFRetString(error)));
+    };
+#endif
     initRes = AMF_OK;
     useInit |= for10bit; //10bitが可能かをチェックするには、P010で初期化してみる必要がある
     PrintMes(RGY_LOG_DEBUG, _T("Getting caps for %s%s encoding.\n"), codec_rgy_to_enc(codec), (for10bit) ? _T(" 10bit") : _T(""));
@@ -553,6 +636,9 @@ amf::AMFCapsPtr VCEDevice::getEncCapsImpl(AMF_RESULT& initRes, RGY_CODEC codec, 
 #endif
     if (ret != AMF_OK) {
         initRes = ret;
+#if ENABLE_PROBE_BUILD
+        saveFailure("AMFFactory::CreateComponent", ret);
+#endif
         PrintMes(RGY_LOG_DEBUG, _T("Failed to create component for %s%s encoding.\n"), codec_rgy_to_enc(codec), (for10bit) ? _T(" 10bit") : _T(""));
         return nullptr;
     }
@@ -585,6 +671,9 @@ amf::AMFCapsPtr VCEDevice::getEncCapsImpl(AMF_RESULT& initRes, RGY_CODEC codec, 
             params.Apply(p_encoder, AMF_PARAM_STATIC);
             initRes = p_encoder->Init((for10bit) ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12, dummy_width, dummy_height);
             if (initRes != AMF_OK) {
+#if ENABLE_PROBE_BUILD
+                saveFailure("AMFComponent::Init", initRes);
+#endif
                 PrintMes(RGY_LOG_DEBUG, _T("Failed to init component for %s%s encoding.\n"), codec_rgy_to_enc(codec), (for10bit) ? _T(" 10bit") : _T(""));
                 return nullptr;
             }
@@ -593,6 +682,9 @@ amf::AMFCapsPtr VCEDevice::getEncCapsImpl(AMF_RESULT& initRes, RGY_CODEC codec, 
         ret = p_encoder->GetCaps(&encoderCaps);
         if (ret != AMF_OK) {
             initRes = ret;
+#if ENABLE_PROBE_BUILD
+            saveFailure("AMFComponent::GetCaps", ret);
+#endif
             PrintMes(RGY_LOG_DEBUG, _T("Failed to get caps for %s%s encoding.\n"), codec_rgy_to_enc(codec), (for10bit) ? _T(" 10bit") : _T(""));
         }
         PrintMes(RGY_LOG_DEBUG, _T("Got caps for %s%sencoding.\n"), codec_rgy_to_enc(codec), (for10bit) ? _T(" 10bit") : _T(""));

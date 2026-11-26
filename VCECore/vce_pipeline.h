@@ -45,6 +45,9 @@
 #include "Trace.h"
 
 #include "rgy_version.h"
+#if ENABLE_PROBE_BUILD
+#include "rgy_probe_cli.h"
+#endif
 #include "rgy_err.h"
 #include "rgy_util.h"
 #include "rgy_log.h"
@@ -2326,6 +2329,10 @@ public:
                 return { RGY_ERR_MORE_DATA, nullptr };
             }
             if (ar != AMF_OK) {
+#if ENABLE_PROBE_BUILD
+                rgy_probe::remember_failure(rgy_probe::failure("encode_failed", "AMFComponent::QueryOutput",
+                    static_cast<int>(ar), rgy_probe::utf8(AMFRetString(ar))));
+#endif
                 return { err_to_rgy(ar), nullptr };
             }
         } catch (...) {
@@ -2421,6 +2428,12 @@ public:
             } else if (ar == AMF_REPEAT) {
                 pSurface = nullptr;
             } else {
+#if ENABLE_PROBE_BUILD
+                if (ar != AMF_OK) {
+                    rgy_probe::remember_failure(rgy_probe::failure("encode_failed", "AMFComponent::SubmitInput",
+                        static_cast<int>(ar), rgy_probe::utf8(AMFRetString(ar))));
+                }
+#endif
                 return err_to_rgy(ar);
             }
         }
@@ -2547,6 +2560,10 @@ public:
                     return RGY_ERR_MORE_SURFACE;
                 }
                 if (ar != AMF_OK) {
+#if ENABLE_PROBE_BUILD
+                    rgy_probe::remember_failure(rgy_probe::failure("encode_failed", "AMFComponent::Drain",
+                        static_cast<int>(ar), rgy_probe::utf8(AMFRetString(ar))));
+#endif
                     return err_to_rgy(ar);
                 }
                 m_drainSent = true;
