@@ -23,6 +23,7 @@ Global
 		Release|x64 = Release|x64
 		RelStatic|Win32 = RelStatic|Win32
 		RelStatic|x64 = RelStatic|x64
+		RelProbe|x64 = RelProbe|x64
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
 		{05D4409E-70DD-489B-9A83-268E6CB1B4C5}.Debug|Win32.ActiveCfg = Debug|Win32
@@ -37,6 +38,7 @@ Global
 		{05D4409E-70DD-489B-9A83-268E6CB1B4C5}.Release|x64.Build.0 = Release|x64
 		{05D4409E-70DD-489B-9A83-268E6CB1B4C5}.RelStatic|Win32.ActiveCfg = RelStatic|Win32
 		{05D4409E-70DD-489B-9A83-268E6CB1B4C5}.RelStatic|x64.ActiveCfg = RelStatic|x64
+		{05D4409E-70DD-489B-9A83-268E6CB1B4C5}.RelProbe|x64.ActiveCfg = RelStatic|x64
 		{06E67B5B-0DA2-4503-A1CA-D75F94BD977A}.Debug|Win32.ActiveCfg = Debug|Win32
 		{06E67B5B-0DA2-4503-A1CA-D75F94BD977A}.Debug|Win32.Build.0 = Debug|Win32
 		{06E67B5B-0DA2-4503-A1CA-D75F94BD977A}.Debug|x64.ActiveCfg = Debug|x64
@@ -53,6 +55,8 @@ Global
 		{06E67B5B-0DA2-4503-A1CA-D75F94BD977A}.RelStatic|Win32.Build.0 = RelStatic|Win32
 		{06E67B5B-0DA2-4503-A1CA-D75F94BD977A}.RelStatic|x64.ActiveCfg = RelStatic|x64
 		{06E67B5B-0DA2-4503-A1CA-D75F94BD977A}.RelStatic|x64.Build.0 = RelStatic|x64
+		{06E67B5B-0DA2-4503-A1CA-D75F94BD977A}.RelProbe|x64.ActiveCfg = RelProbe|x64
+		{06E67B5B-0DA2-4503-A1CA-D75F94BD977A}.RelProbe|x64.Build.0 = RelProbe|x64
 		{6F2D2D39-4BA4-4AB5-9D57-A7C1417EAFFA}.Debug|Win32.ActiveCfg = Debug|Win32
 		{6F2D2D39-4BA4-4AB5-9D57-A7C1417EAFFA}.Debug|x64.ActiveCfg = Debug|x64
 		{6F2D2D39-4BA4-4AB5-9D57-A7C1417EAFFA}.DebugStatic|Win32.ActiveCfg = DebugStatic|Win32
@@ -65,6 +69,8 @@ Global
 		{6F2D2D39-4BA4-4AB5-9D57-A7C1417EAFFA}.RelStatic|Win32.Build.0 = RelStatic|Win32
 		{6F2D2D39-4BA4-4AB5-9D57-A7C1417EAFFA}.RelStatic|x64.ActiveCfg = RelStatic|x64
 		{6F2D2D39-4BA4-4AB5-9D57-A7C1417EAFFA}.RelStatic|x64.Build.0 = RelStatic|x64
+		{6F2D2D39-4BA4-4AB5-9D57-A7C1417EAFFA}.RelProbe|x64.ActiveCfg = RelProbe|x64
+		{6F2D2D39-4BA4-4AB5-9D57-A7C1417EAFFA}.RelProbe|x64.Build.0 = RelProbe|x64
 		{A34CA86D-6C2B-482F-984E-2687459E65E9}.Debug|Win32.ActiveCfg = Debug|Win32
 		{A34CA86D-6C2B-482F-984E-2687459E65E9}.Debug|Win32.Build.0 = Debug|Win32
 		{A34CA86D-6C2B-482F-984E-2687459E65E9}.Debug|x64.ActiveCfg = Debug|x64
@@ -81,6 +87,8 @@ Global
 		{A34CA86D-6C2B-482F-984E-2687459E65E9}.RelStatic|Win32.Build.0 = RelStatic|Win32
 		{A34CA86D-6C2B-482F-984E-2687459E65E9}.RelStatic|x64.ActiveCfg = RelStatic|x64
 		{A34CA86D-6C2B-482F-984E-2687459E65E9}.RelStatic|x64.Build.0 = RelStatic|x64
+		{A34CA86D-6C2B-482F-984E-2687459E65E9}.RelProbe|x64.ActiveCfg = RelStatic|x64
+		{A34CA86D-6C2B-482F-984E-2687459E65E9}.RelProbe|x64.Build.0 = RelStatic|x64
 		{391C0E63-2ABD-4F61-8F32-AC6CD8321D34}.Debug|Win32.ActiveCfg = Debug|Win32
 		{391C0E63-2ABD-4F61-8F32-AC6CD8321D34}.Debug|x64.ActiveCfg = Debug|x64
 		{391C0E63-2ABD-4F61-8F32-AC6CD8321D34}.DebugStatic|Win32.ActiveCfg = DebugStatic|Win32
@@ -93,6 +101,8 @@ Global
 		{391C0E63-2ABD-4F61-8F32-AC6CD8321D34}.RelStatic|Win32.Build.0 = RelStatic|Win32
 		{391C0E63-2ABD-4F61-8F32-AC6CD8321D34}.RelStatic|x64.ActiveCfg = RelStatic|x64
 		{391C0E63-2ABD-4F61-8F32-AC6CD8321D34}.RelStatic|x64.Build.0 = RelStatic|x64
+		{391C0E63-2ABD-4F61-8F32-AC6CD8321D34}.RelProbe|x64.ActiveCfg = RelStatic|x64
+		{391C0E63-2ABD-4F61-8F32-AC6CD8321D34}.RelProbe|x64.Build.0 = RelStatic|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
