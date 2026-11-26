@@ -25,6 +25,7 @@
 //
 // ------------------------------------------------------------------------------------------
 
+#include <array>
 #include <algorithm>
 #include <vector>
 #include <set>
@@ -906,6 +907,34 @@ int _tmain(int argc, TCHAR **argv) {
 }
 
 #if ENABLE_PROBE_BUILD
+static void vce_probe_encode_caps(rgy_probe::Json& item, VCEDevice& device) {
+    constexpr std::array codecs = { RGY_CODEC_H264, RGY_CODEC_HEVC, RGY_CODEC_AV1 };
+#if ENABLE_VAAPI
+    if (device.va()) {
+        rgy_probe::set_encode_caps(item, device.va()->encCaps(codecs[0]).available,
+            device.va()->encCaps(codecs[1]).available, device.va()->encCaps(codecs[2]).available);
+        return;
+    }
+#endif
+    // --check-hwと同じAMFのcapsを照会し、非対応と照会失敗を区別する。
+    std::array<bool, codecs.size()> available{};
+    for (size_t index = 0; index < codecs.size(); ++index) {
+        const auto codec = codecs[index];
+        available[index] = device.getEncCaps(codec) != nullptr;
+        if (!available[index]) {
+            auto failure = device.probeEncoderCapsFailure(codec);
+            if (!failure.is_null() && failure.at("reason") == "unsupported_codec") continue;
+            if (failure.is_null()) {
+                failure = rgy_probe::failure("encoder_init_failed", "AMFComponent::GetCaps",
+                    nullptr, "Could not query encode capabilities for this device.");
+            }
+            rgy_probe::set_encode_failure(item, std::move(failure));
+            return;
+        }
+    }
+    rgy_probe::set_encode_caps(item, available[0], available[1], available[2]);
+}
+
 static int vce_probe_devices(const char *backend) {
     VCECore core;
     std::vector<std::unique_ptr<VCEDevice>> devList;
@@ -914,6 +943,7 @@ static int vce_probe_devices(const char *backend) {
     for (auto& dev : devList) {
         auto device = dev->probeIdentity();
         device["name"] = rgy_probe::utf8(dev->name().c_str());
+        vce_probe_encode_caps(device, *dev);
         devices.push_back(std::move(device));
     }
     auto failure = status == RGY_ERR_NONE ? rgy_probe::Json(nullptr) : rgy_probe::get_failure();

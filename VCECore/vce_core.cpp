@@ -5247,8 +5247,14 @@ RGY_ERR VCECore::probeDeviceList(VCEBackend backend, std::vector<std::unique_ptr
     }
     // 番号合わせ用のAMF照会で失敗しても、選択されたバックエンドの列挙を続ける。
     rgy_probe::clear_failure();
+#if defined(_WIN32) || defined(_WIN64)
+    // --check-hwと同様にWindowsのAMF照会ではOpenCLコンテキストを有効にする。
+    constexpr bool enableOpenCLForCaps = true;
+#else
+    constexpr bool enableOpenCLForCaps = false;
+#endif
     devices = createDeviceList(prm.interopD3d9, prm.interopD3d11, prm.ctrl.enableVulkan,
-        false, false, false, 0);
+        enableOpenCLForCaps, false, false, 0);
     return devices.empty() ? RGY_ERR_DEVICE_NOT_FOUND : RGY_ERR_NONE;
 }
 #endif
