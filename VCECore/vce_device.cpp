@@ -26,6 +26,9 @@
 // ------------------------------------------------------------------------------------------
 
 #include "vce_device.h"
+#if ENABLE_VAAPI && ENABLE_VULKAN
+#include "rgy_gpu_inventory.h"
+#endif
 #include "vce_amf.h"
 #include "vce_util.h"
 #include "VideoDecoderUVD.h"
@@ -127,7 +130,7 @@ std::string VCEDevice::vulkanPciBusId() {
                 VkPhysicalDeviceProperties2 properties = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
                 properties.pNext = &pci;
                 vk->vkGetPhysicalDeviceProperties2(m_vk.GetPhysicalDevice(), &properties);
-                const auto id = strsprintf("%04x:%02x:%02x.%x", pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction);
+                const auto id = rgy_gpu_inventory::format_pci_bdf(pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction).value_or(std::string());
                 PrintMes(RGY_LOG_DEBUG, _T("PCI bus ID from Vulkan: %s.\n"), char_to_tstring(id).c_str());
                 return id;
             }
