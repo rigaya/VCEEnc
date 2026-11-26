@@ -3621,9 +3621,7 @@ RGY_ERR VCECore::AddFilterOpenCL(std::vector<std::unique_ptr<RGYFilter>>&clfilte
 }
 
 RGY_ERR VCECore::initEncoder(VCEParam *prm) {
-#if ENABLE_PROBE_BUILD
-    rgy_probe::event("encoder_init");
-#endif
+    RGY_PROBE(rgy_probe::event("encoder_init"));
 #if ENABLE_VAAPI
     if (m_backend == VCEBackend::VAAPI && prm->common.metric.enabled()) {
         PrintMes(RGY_LOG_ERROR, _T("Video quality metrics (%s) are not supported with --backend vaapi.\n"), prm->common.metric.enabled_metric().c_str());
@@ -4835,9 +4833,7 @@ RGY_ERR VCECore::initDevice(std::vector<std::unique_ptr<VCEDevice>> &gpuList, in
     }
     PrintMes(RGY_LOG_DEBUG, _T("InitDevice: device #%d (%s) selected.\n"), (*gpu)->id(), (*gpu)->name().c_str());
     m_dev = std::move(*gpu);
-#if ENABLE_PROBE_BUILD
-    rgy_probe::set_device(m_dev->probeIdentity());
-#endif
+    RGY_PROBE(rgy_probe::set_device(m_dev->probeIdentity()));
     if (m_deviceUsage) {
         m_deviceUsage->startProcessMonitor(m_dev->id());
         // 登録を解除するプロセスを起動
@@ -5223,9 +5219,7 @@ std::vector<std::unique_ptr<VCEDevice>> VCECore::createDeviceList(bool interopD3
 #if ENABLE_VAAPI
 std::vector<std::unique_ptr<VCEDevice>> VCECore::createDeviceListVA(bool enableOpenCL, bool enableVppPerfMonitor, int openCLBuildThreads,
     int targetDeviceId, const tstring& clPerfDumpDir, double clPerfTimelineSec) {
-#if ENABLE_PROBE_BUILD
-    rgy_probe::event("enumerate");
-#endif
+    RGY_PROBE(rgy_probe::event("enumerate"));
     std::vector<std::unique_ptr<VCEDevice>> devices;
     for (const auto& info : enumerateVADevices(VCE_VA_VENDOR_ID_AMD, 0, m_pLog.get(), nullptr, m_vaPciBusIds)) {
         if (targetDeviceId >= 0 && info.id != targetDeviceId) continue;
@@ -5263,9 +5257,7 @@ RGY_ERR VCECore::initBackend(VCEParam *prm) {
     m_amfProbeDevices.clear();
 #if !ENABLE_VAAPI
     if (prm->backend == VCEBackend::VAAPI) {
-#if ENABLE_PROBE_BUILD
-        rgy_probe::remember_failure(rgy_probe::failure("backend_not_built"));
-#endif
+        RGY_PROBE(rgy_probe::remember_failure(rgy_probe::failure("backend_not_built")));
         PrintMes(RGY_LOG_ERROR, _T("VA-API is not available in this build.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
@@ -5819,9 +5811,7 @@ RGY_ERR VCECore::run_decode() {
 
 
 RGY_ERR VCECore::run2() {
-#if ENABLE_PROBE_BUILD
-    rgy_probe::event("encode");
-#endif
+    RGY_PROBE(rgy_probe::event("encode"));
     PrintMes(RGY_LOG_DEBUG, _T("Encode Thread: RunEncode2...\n"));
     if (m_pipelineTasks.size() == 0) {
         PrintMes(RGY_LOG_DEBUG, _T("Failed to create pipeline: size = 0.\n"));
@@ -5948,9 +5938,7 @@ RGY_ERR VCECore::run2() {
     }
     // flush
     if (err == RGY_ERR_MORE_BITSTREAM) { // 読み込みの完了を示すフラグ
-#if ENABLE_PROBE_BUILD
-        rgy_probe::event("drain");
-#endif
+        RGY_PROBE(rgy_probe::event("drain"));
         err = RGY_ERR_NONE;
         for (auto& task : m_pipelineTasks) {
             task->setOutputMaxQueueSize(0); //flushのため

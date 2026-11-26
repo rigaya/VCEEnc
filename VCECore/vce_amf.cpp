@@ -206,9 +206,7 @@ void VCEAMF::Terminate() {
 }
 
 RGY_ERR VCEAMF::initAMFFactory(int deviceId) {
-#if ENABLE_PROBE_BUILD
-    rgy_probe::event("load_library");
-#endif
+    RGY_PROBE(rgy_probe::event("load_library"));
     const char *overridePath = std::getenv("VCEENC_AMF_DLL_OVERRIDE");
 #if ENABLE_PROBE_BUILD && defined(_WIN32)
     DWORD driverStoreLoadError = ERROR_SUCCESS;
@@ -301,9 +299,7 @@ RGY_ERR VCEAMF::initAMFFactory(int deviceId) {
 #endif
     AMFInit_Fn initFun = (AMFInit_Fn)RGY_GET_PROC_ADDRESS(m_dll.get(), AMF_INIT_FUNCTION_NAME);
     if (initFun == NULL) {
-#if ENABLE_PROBE_BUILD
-        recordMissingSymbol(AMF_INIT_FUNCTION_NAME);
-#endif
+        RGY_PROBE(recordMissingSymbol(AMF_INIT_FUNCTION_NAME));
         PrintMes(RGY_LOG_ERROR, _T("Failed to load %s.\n"), AMF_INIT_FUNCTION_NAME);
         return RGY_ERR_NOT_FOUND;
     }
@@ -318,9 +314,7 @@ RGY_ERR VCEAMF::initAMFFactory(int deviceId) {
     }
     AMFQueryVersion_Fn versionFun = (AMFQueryVersion_Fn)RGY_GET_PROC_ADDRESS(m_dll.get(), AMF_QUERY_VERSION_FUNCTION_NAME);
     if (versionFun == NULL) {
-#if ENABLE_PROBE_BUILD
-        recordMissingSymbol(AMF_QUERY_VERSION_FUNCTION_NAME);
-#endif
+        RGY_PROBE(recordMissingSymbol(AMF_QUERY_VERSION_FUNCTION_NAME));
         PrintMes(RGY_LOG_ERROR, _T("Failed to load %s.\n"), AMF_QUERY_VERSION_FUNCTION_NAME);
         return RGY_ERR_NOT_FOUND;
     }
@@ -354,9 +348,7 @@ RGY_ERR VCEAMF::initTracer(int log_level) {
 }
 
 std::vector<std::unique_ptr<VCEDevice>> VCEAMF::createDeviceList(bool interopD3d9, bool interopD3d11, RGYParamInitVulkan interopVulkan, bool enableOpenCL, bool enableVppPerfMonitor, bool enableAV1HWDec, int openCLBuildThreads, int targetDeviceId, const tstring& clPerfDumpDir, const double clPerfTimelineSec) {
-#if ENABLE_PROBE_BUILD
-    rgy_probe::event("enumerate");
-#endif
+    RGY_PROBE(rgy_probe::event("enumerate"));
     std::vector<std::unique_ptr<VCEDevice>> devs;
     int adapterCount = 0;
 #if ENABLE_D3D11
