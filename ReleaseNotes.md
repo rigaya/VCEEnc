@@ -1,5 +1,16 @@
 # VCEEnc Release Notes
 
+## 9.24
+
+- Add `hdr2sdr=bt2446a` and `bt2446a-preview` to [--vpp-colorspace](./VCEEncC_Options.en.md#--vpp-colorspace-param1value1param2value2).
+- Speed up [--vpp-kfm](./VCEEncC_Options.en.md#--vpp-kfm-param1value1param2value2).
+- Speed up [--vpp-afs](./VCEEncC_Options.en.md#--vpp-afs-param1value1param2value2).
+- Fix minor issues in [--vpp-afs](./VCEEncC_Options.en.md#--vpp-afs-param1value1param2value2).
+- Fix [--parallel](./VCEEncC_Options.en.md#--parallel-int-or-string) with [--vpp-afs](./VCEEncC_Options.en.md#--vpp-afs-param1value1param2value2) and [--tcfile-in](./VCEEncC_Options.en.md#--tcfile-in-string) applying the 1/4 timebase twice, which made the video 4x as long.
+- Fix a race when [--audio-filter](./VCEEncC_Options.en.md#--audio-filter-intstringstring) is reinitialized while the encode thread is still using it.
+- Support libplacebo API 387.
+- Update the FFmpeg libraries to 9.1.
+
 ## 9.23
 
 - Add VPP filter preview. ( With [HWEncVppPreview](https://github.com/rigaya/HWEncVppPreview) )

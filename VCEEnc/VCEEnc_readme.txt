@@ -188,6 +188,17 @@ Radeon RX7900XT
 今後の更新で設定ファイルの互換性がなくなるかもしれません。
 
 【どうでもいいメモ】
+2026.11.28 (9.24)
+[VCEEncC]
+- --vpp-colorspaceのhdr2sdrにbt2446aとbt2446a-previewを追加。
+- --vpp-kfmを高速化。
+- --vpp-afsを高速化。
+- --vpp-afsの細かい不具合を修正。
+- --vpp-afsと--tcfile-inの分割並列で、timebaseの1/4が二重になり映像時間が4倍になる問題を修正。
+- --audio-filterの再初期化時にエンコードスレッドと競合する問題を修正。
+- libplacebo API 387に対応。
+- 使用するffmpegのライブラリを9.1に更新。
+
 2026.11.14 (9.23)
 [VCEEncC]
 - VPPフィルタのプレビューを可能に。(HWEncVppPreview)

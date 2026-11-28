@@ -30,6 +30,8 @@
   　　例: [--vpp-afs](./VCEEncC_Options.en.md#--vpp-afs-param1value1param2value2)
     - githubのissue (#xxx)が含まれる変更は下記のように記載する
       例: Fix ~ error in [--vpp-afs](./VCEEncC_Options.en.md#--vpp-afs-param1value1param2value2). ( #xxx )
+    - githubの作者 yyy によるpull request (#xxx)が含まれる変更は下記のように記載する
+      例: Fix ~ error in [--vpp-afs](./VCEEncC_Options.en.md#--vpp-afs-param1value1param2value2). ( #xxx ) by @yyy
   
   - この変更のトピックとなる変更を1～2つピックアップし、100文字程度でまとめた文章例を(日本語で)作成する。
     - git logのメッセージの文体に近い形としつつ、ですます調で過去形にすること。
