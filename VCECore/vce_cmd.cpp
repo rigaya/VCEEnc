@@ -206,6 +206,17 @@ tstring encoder_help() {
         _T("   --qp-max <int>               set max qp\n")
         _T("   --qp-min <int>               set min qp\n")
         _T("   --qvbr-quality <int>         set QVBR level (0 - 51)\n")
+        _T("   --dynamic-rc <range>,<param>=<value>[,...]\n")
+        _T("                                change rate control in an input frame or timestamp range\n")
+        _T("      start=<int>,end=<int>      inclusive input frame range\n")
+        _T("      start-time=<float>,end-time=<float>\n")
+        _T("                                half-open timestamp range in seconds\n")
+        _T("      cqp=<int>[:<int>[:<int>]]  set QP (i[:p[:b]]) in CQP mode\n")
+        _T("      cbr=,vbr=,vbr-lat=,vbrhq=,cbrhq=<int>\n")
+        _T("                                set bitrate (kbps) in each mode\n")
+        _T("      qvbr=<int>                set QVBR level (0 - 51)\n")
+        _T("      qvbr-quality=<int>        set QVBR level (0 - 51)\n")
+        _T("      max-bitrate=<int>         set max bitrate (kbps)\n")
         _T("-b,--bframes <int>              set consecutive b frames (default: %d)\n")
         _T("   --(no-)b-pyramid             enable b-pyramid feature (default: auto)\n")
         _T("   --b-deltaqp <int>            set qp offset for non-ref b frames (default: auto)\n")
@@ -774,6 +785,201 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
         }
         pParams->rateControl = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR;
         pParams->qvbrLevel = value;
+        return 0;
+    }
+    if (IS_OPTION("dynamic-rc")) {
+        // 値がない(または値が '-' 始まりの)場合は静かに無視して続行する
+        // (QSVEnc/NVEncと同じ挙動。selftestのフラグ形式探索もこれに依存する)
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        bool rc_mode_defined = false;
+        bool frame_range_defined = false;
+        bool time_range_defined = false;
+        // サブパラメータ名はCLIオプション名と揃える (vbrhq/cbrhq等)。
+        // vbr-latはCLIオプションはないがRCリストに存在するモード。
+        // RCモード値はH264ベースで受け取り、parse_cmdの後処理でコーデック固有値へ変換する。
+        auto paramList = std::vector<std::string>{ "start", "end", "start-time", "end-time", "cqp", "qvbr-quality", "max-bitrate" };
+        for (int j = 0; list_vce_dynamic_rc_mode_names[j].name; j++) {
+            paramList.push_back(tchar_to_string(list_vce_dynamic_rc_mode_names[j].name));
+        }
+        VCERCParam rcPrm;
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = param.substr(0, pos);
+                auto param_val = param.substr(pos + 1);
+                param_arg = tolowercase(param_arg);
+                if (param_arg == _T("start")) {
+                    try {
+                        rcPrm.start = std::stoi(param_val);
+                        frame_range_defined = true;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("end")) {
+                    try {
+                        rcPrm.end = std::stoi(param_val);
+                        frame_range_defined = true;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("start-time") || param_arg == _T("end-time")) {
+                    try {
+                        const auto value = std::stod(param_val);
+                        if (!std::isfinite(value) || value < 0.0) {
+                            throw std::invalid_argument("time");
+                        }
+                        ((param_arg == _T("start-time")) ? rcPrm.startTime : rcPrm.endTime) = value;
+                        time_range_defined = true;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("cqp")) {
+                    int ret = rcPrm.qp.parse(param_val.c_str());
+                    if (ret != 0) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    rcPrm.rateControl = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP;
+                    rc_mode_defined = true;
+                    continue;
+                }
+                if (param_arg == _T("qvbr-quality")) {
+                    int value = 0;
+                    try {
+                        value = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (value < 0) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("qvbr-quality should be positive value."));
+                        return 1;
+                    }
+                    // --qvbr-qualityと同じ挙動: モードをQVBRにして品質レベルを設定 (ビットレートは変更しない)
+                    rcPrm.rateControl = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR;
+                    rcPrm.qvbrLevel = value;
+                    rc_mode_defined = true;
+                    continue;
+                }
+                if (param_arg == _T("qvbr")) {
+                    int value = 0;
+                    try {
+                        value = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (value < 0) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("qvbr should be positive value."));
+                        return 1;
+                    }
+                    // --qvbrと同じ挙動: 値は品質レベルで、ビットレート指定を無効化する
+                    rcPrm.rateControl = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR;
+                    rcPrm.nBitrate = 0;
+                    rcPrm.qvbrLevel = value;
+                    rc_mode_defined = true;
+                    continue;
+                }
+                if (param_arg == _T("max-bitrate")) {
+                    int value = 0;
+                    try {
+                        value = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (value < 0) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("max-bitrate should be positive value."));
+                        return 1;
+                    }
+                    rcPrm.nMaxBitrate = value;
+                    continue;
+                }
+                // その他のRCモード (cbr/vbr/vbr-lat/vbrhq/cbrhq): 値はビットレート(kbps)
+                {
+                    int h264RateControl = -1;
+                    for (int j = 0; list_vce_dynamic_rc_mode_names[j].name; j++) {
+                        // パース時はコーデック未確定でも名前で照合できるためH264ベースの値を使う
+                        // (tstringとconst TCHAR*の比較に揃える。UNICODEビルドでも安全)
+                        if (param_arg == list_vce_dynamic_rc_mode_names[j].name) {
+                            h264RateControl = list_vce_dynamic_rc_mode_names[j].h264RateControl;
+                            break;
+                        }
+                    }
+                    if (h264RateControl >= 0) {
+                        int value = 0;
+                        try {
+                            value = std::stoi(param_val);
+                        } catch (...) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                        if (value < 0) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("bitrate should be positive value."));
+                            return 1;
+                        }
+                        rcPrm.rateControl = h264RateControl;
+                        rcPrm.nBitrate = value;
+                        rc_mode_defined = true;
+                        continue;
+                    }
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                // 位置指定形: <start>:<end> (フレーム範囲)
+                pos = param.find_first_of(_T(":"));
+                if (pos != std::string::npos) {
+                    auto param_val0 = param.substr(0, pos);
+                    auto param_val1 = param.substr(pos + 1);
+                    try {
+                        rcPrm.start = std::stoi(param_val0);
+                        rcPrm.end = std::stoi(param_val1);
+                        frame_range_defined = true;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(option_name, param);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        // パース後検証 (QSVEnc/NVEncと同じ項目)
+        if (!rc_mode_defined) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("rate control mode unspecified!"));
+            return 1;
+        }
+        if (frame_range_defined && time_range_defined) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("frame and time ranges cannot be specified together!"));
+            return 1;
+        }
+        if (!time_range_defined && rcPrm.start < 0) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("start frame ID unspecified!"));
+            return 1;
+        }
+        if (rcPrm.end > 0 && rcPrm.start > rcPrm.end) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("start frame ID must be smaller than end frame ID!"));
+            return 1;
+        }
+        if (time_range_defined && rcPrm.startTime >= 0.0 && rcPrm.endTime >= 0.0 && rcPrm.startTime > rcPrm.endTime) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("start time must be smaller than end time!"));
+            return 1;
+        }
+        pParams->dynamicRC.push_back(rcPrm);
         return 0;
     }
     if (IS_OPTION("qp-max")) {
@@ -1552,28 +1758,7 @@ int parse_cmd(VCEParam *pParams, int nArgNum, const TCHAR **strInput, bool ignor
         //    pParams->qualityPreset = AMF_VIDEO_ENCODER_QUALITY_PRESET_QUALITY;
         //}
     } else if (pParams->codec == RGY_CODEC_HEVC) {
-        int h264RateControl = pParams->rateControl;
-        switch (h264RateControl) {
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR:
-            pParams->rateControl = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR;
-            break;
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR:
-            pParams->rateControl = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR;
-            break;
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR:
-            pParams->rateControl = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR;
-            break;
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR:
-            pParams->rateControl = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_QUALITY_VBR;
-            break;
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR:
-            pParams->rateControl = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR;
-            break;
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP:
-        default:
-            pParams->rateControl = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CONSTANT_QP;
-            break;
-        }
+        pParams->rateControl = convert_rc_method(RGY_CODEC_HEVC, pParams->rateControl);
         int h264qualityPreset = pParams->qualityPreset;
         switch (h264qualityPreset) {
         case AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED:
@@ -1591,28 +1776,7 @@ int parse_cmd(VCEParam *pParams, int nArgNum, const TCHAR **strInput, bool ignor
             break;
         }
     } else if (pParams->codec == RGY_CODEC_AV1) {
-        int h264RateControl = pParams->rateControl;
-        switch (h264RateControl) {
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR:
-            pParams->rateControl = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR;
-            break;
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR:
-            pParams->rateControl = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR;
-            break;
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR:
-            pParams->rateControl = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR;
-            break;
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR:
-            pParams->rateControl = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_QUALITY_VBR;
-            break;
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR:
-            pParams->rateControl = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR;
-            break;
-        case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP:
-        default:
-            pParams->rateControl = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CONSTANT_QP;
-            break;
-        }
+        pParams->rateControl = convert_rc_method(RGY_CODEC_AV1, pParams->rateControl);
         int h264qualityPreset = pParams->qualityPreset;
         switch (h264qualityPreset) {
         case AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED:
@@ -1634,6 +1798,13 @@ int parse_cmd(VCEParam *pParams, int nArgNum, const TCHAR **strInput, bool ignor
     } else {
         print_cmd_error_msg(_T("Unsupported codec!"));
         return 1;
+    }
+    // --dynamic-rc のゾーンも基本設定と同じコーデック固有値へ変換する
+    // (H264は変換不要。RAW/AVCODECはエンコードしないのでH264ベースのままでも無害)
+    if (pParams->codec == RGY_CODEC_HEVC || pParams->codec == RGY_CODEC_AV1) {
+        for (auto& rc : pParams->dynamicRC) {
+            rc.rateControl = convert_rc_method(pParams->codec, rc.rateControl);
+        }
     }
 
 #if ENABLE_VPP_FILTER_ONNX
@@ -1875,6 +2046,42 @@ tstring gen_cmd(const VCEParam *pParams, bool save_disabled_prm, RGYDisableGenCm
             cmd << _T(" --qvbr-quality ") << pParams->qvbrLevel;
         } else {
             cmd << _T(" --qvbr ") << pParams->qvbrLevel;
+        }
+    }
+    // 動的レート制御は要素ごとに1つの --dynamic-rc として出力する
+    // サブパラメータ名はパーサが受理する名前 (list_vce_dynamic_rc_mode_names) と一致させる
+    for (const auto& rc : pParams->dynamicRC) {
+        cmd << _T(" --dynamic-rc ");
+        if (rc.startTime >= 0.0 || rc.endTime >= 0.0) {
+            if (rc.startTime >= 0.0) {
+                cmd << _T("start-time=") << rc.startTime;
+            }
+            if (rc.endTime >= 0.0) {
+                if (rc.startTime >= 0.0) cmd << _T(",");
+                cmd << _T("end-time=") << rc.endTime;
+            }
+        } else {
+            cmd << _T("start=") << rc.start;
+            if (rc.end >= 0) {
+                cmd << _T(",end=") << rc.end;
+            }
+        }
+        if (rc.rateControl == get_codec_cqp(pParams->codec)) {
+            cmd << _T(",cqp=") << rc.qp.qpI << _T(":") << rc.qp.qpP << _T(":") << rc.qp.qpB;
+        } else if (rc.rateControl == get_codec_qvbr(pParams->codec)) {
+            // 基本設定の --qvbr と同じ: ビットレートが指定されている場合は
+            // vbr= + qvbr-quality= の形で保持する (qvbr-quality= を最後にしてモードをQVBRにする)
+            if (rc.nBitrate != 0) {
+                cmd << _T(",vbr=") << rc.nBitrate;
+                cmd << _T(",qvbr-quality=") << rc.qvbrLevel;
+            } else {
+                cmd << _T(",qvbr=") << rc.qvbrLevel;
+            }
+        } else {
+            cmd << _T(",") << get_dynamic_rc_mode_name(pParams->codec, rc.rateControl) << _T("=") << rc.nBitrate;
+        }
+        if (rc.nMaxBitrate > 0) {
+            cmd << _T(",max-bitrate=") << rc.nMaxBitrate;
         }
     }
     OPT_NUM(_T("--output-depth"), outputDepth);

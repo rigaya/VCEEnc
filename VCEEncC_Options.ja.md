@@ -56,6 +56,7 @@
   - [--vbr \<int\>   (可変ビットレート)](#--vbr-int---可変ビットレート)
   - [--vbrhq \<int\>   (可変ビットレート (高品質)) \[H.264/AV1\]](#--vbrhq-int---可変ビットレート-高品質-h264av1)
   - [--qvbr \<int\>   (可変ビットレート) \[H.264/AV1\]](#--qvbr-int---可変ビットレート-h264av1)
+  - [--dynamic-rc &lt;range&gt;,&lt;param&gt;=&lt;value&gt;\[,...\]](#--dynamic-rc-rangeparamvalue)
 - [その他のオプション](#その他のオプション)
   - [-u, --preset](#-u---preset)
   - [--output-depth \<int\>](#--output-depth-int)
@@ -485,6 +486,56 @@ CQP(固定量子化量)でエンコードを行う。&lt;Iフレーム&gt;:&lt;P
 QVBRの品質レベルを指定してエンコードを行う。0-51の間で指定する。
 
 ```--qvbr <x>```は```--vbr 0 --qvbr-quality <x>```の省略形。
+
+### --dynamic-rc &lt;range&gt;,&lt;param&gt;=&lt;value&gt;[,...]
+指定した入力フレーム番号または表示時刻の範囲について、レート制御のパラメータを変更する。
+下記のパラメータのうちレート制御モードをひとつ指定し、必要に応じて最大ビットレートと目標品質(qvbr-quality)を追加する。
+
+- **範囲パラメータ**
+  - `start=<int>`, `end=<int>`: 入力フレーム番号で指定する。`start <= フレーム番号 <= end` の両端を含む範囲。`start` は必須で、`end` の省略時は終端まで。位置指定の `<start>:<end>` は `start=`/`end=` と同等。
+  - `start-time=<float>`, `end-time=<float>`: 秒単位の表示時刻で指定する。`start-time <= 表示時刻 < end-time` の終了を含まない範囲。省略した側はストリームの先頭または終端になる。
+
+  フレーム番号と表示時刻の範囲パラメータは、同じ `--dynamic-rc` 内では併用できない。複数の `--dynamic-rc` 間では混在できる。範囲が重複する場合は、先に指定した `--dynamic-rc` が優先される。
+
+- **必須パラメータ**
+  下記パラメータのうち、必ずひとつは指定が必要。
+  - [cqp](#--cqp-int-or-intintint固定量子化量)=&lt;int&gt; or cqp=&lt;int&gt;:&lt;int&gt;:&lt;int&gt;
+  - [cbr](#--cbr-int---固定ビットレート)=&lt;int&gt;
+  - [vbr](#--vbr-int---可変ビットレート)=&lt;int&gt;
+  - vbr-lat=&lt;int&gt;
+  - [vbrhq](#--vbrhq-int---可変ビットレート-高品質-h264av1)=&lt;int&gt;
+  - [cbrhq](#--cbrhq-int---固定ビットレート-高品質-h264av1)=&lt;int&gt;
+  - [qvbr](#--qvbr-int---可変ビットレート-h264av1)=&lt;int&gt;
+  - [qvbr-quality](#--qvbr-quality-int)=&lt;int&gt;
+
+- **追加パラメータ**
+  - [max-bitrate](#--max-bitrate-int)=&lt;int&gt;
+
+- 注意事項
+  - ビットレートの単位は[kbps](#--cbr-int---固定ビットレート)で、[--cbr](#--cbr-int---固定ビットレート)等と同じ。
+  - `qvbr=` と `qvbr-quality=` はQVBRの品質レベル(0-51)を指定する。`qvbr-quality=` は `vbr=` 等を併用した場合にビットレートを保持する([--qvbr-quality](#--qvbr-quality-int)と[--vbr](#--vbr-int---可変ビットレート)の関係と同じ)。
+  - 範囲外の変更は警告のうえ、そのゾーンだけが無効になる(その範囲のフレームは基本設定でエンコードされる)。
+    - デバイス非対応のレート制御モードを指定した場合
+    - `qvbr` の品質レベルが0-51の範囲外の場合
+  - `vbrhq`/`cbrhq`/`qvbr` はプリプロセス解析(--pa)が必要。デバイスの非対応や10bitエンコードの場合、`vbrhq`/`cbrhq` ゾーンは警告のうえ `vbr`/`cbr` にフォールバックし、`qvbr` ゾーンは警告のうえ無効になる。
+  - ゾーン境界に達するとエンコーダが作り直され、境界フレームがIDRとしてエンコードされる。
+  - [--backend vaapi](#--backend-autoamfvaapi-linux) では利用できない(エラー終了)。
+  - [--parallel](#--parallel-int-or-string) によるファイル分割とは併用できない(並列エンコードは自動的に無効化され、単一プロセスで続行する)。
+
+- Examples
+  ```
+  例1: 入力フレーム番号 3000-3999 の間はvbrの12000kbpsでエンコード、
+       入力フレーム番号 5000-5999 の間はcqpの29でエンコードし、
+       その他の領域はcqpの25でエンコードする。
+    --cqp 25 --dynamic-rc 3000:3999,vbr=12000 --dynamic-rc 5000:5999,cqp=29
+
+  例2: 入力フレーム番号 3000までは、vbrの6000kbpsでエンコードし、
+       入力フレーム番号 3000以降はvbrの12000kbpsでエンコードする。
+    --vbr 6000 --dynamic-rc start=3000,vbr=12000
+
+  例3: 表示時刻120.5秒以上210.0秒未満を、vbrの3000kbps(最大ビットレート4000kbps)でエンコードする。
+    --dynamic-rc start-time=120.5,end-time=210.0,vbr=3000,max-bitrate=4000
+  ```
 
 ## その他のオプション
 

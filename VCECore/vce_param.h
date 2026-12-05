@@ -529,6 +529,64 @@ static inline int get_codec_qvbr(RGY_CODEC codec) {
     return codec_vbr;
 }
 
+// H264ベースのRCメソッド値をコーデック固有値へ変換する。
+// H264とHEVC/AV1ではCBRとVBR_LATの列挙値が入れ替わっているため、
+// CLIオプションや--dynamic-rcゾーンはH264ベースでパースしここで変換する。
+// (既存のHEVC/AV1変換switchにVBR_LATのケースが欠落していた問題もここで直す)
+static inline int convert_rc_method(RGY_CODEC codec, int h264RateControl) {
+    switch (h264RateControl) {
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP:
+        return get_codec_cqp(codec);
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR:
+        return get_codec_cbr(codec);
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR:
+        return get_codec_vbr(codec);
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR:
+        return get_codec_vbr_lat(codec);
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR:
+        return get_codec_qvbr(codec);
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR:
+        return get_codec_hqvbr(codec);
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR:
+        return get_codec_hqcbr(codec);
+    default:
+        // 不明な値はCQPにフォールバック (既存の変換switchと同じ挙動)
+        return get_codec_cqp(codec);
+    }
+}
+
+// --dynamic-rcのサブパラメータ名とH264ベースのRCモード値の対応表。
+// 名前はCLIオプション名と揃える (vbrhq/cbrhq等)。
+// vbr-latはCLIオプションはないがRCリストに存在するモード。
+// 列挙値はコーデックで異なるが、名前はコーデックに依らず共通
+// (コーデック固有値との相互変換はget_codec_*ヘルパ／get_dynamic_rc_mode_nameを使う)。
+const struct {
+    const TCHAR *name;
+    int h264RateControl;
+} list_vce_dynamic_rc_mode_names[] = {
+    { _T("cqp"),     AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP },
+    { _T("cbr"),     AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR },
+    { _T("vbr"),     AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR },
+    { _T("vbr-lat"), AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR },
+    { _T("qvbr"),    AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR },
+    { _T("vbrhq"),   AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR },
+    { _T("cbrhq"),   AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR },
+    { NULL, 0 }
+};
+
+// コーデック固有のRCメソッド値に対応する--dynamic-rcサブパラメータ名を返す
+// (パーサが受理する名前と一致させるため、リスト名ではなくこちらを使う)
+static inline const TCHAR *get_dynamic_rc_mode_name(RGY_CODEC codec, int rateControl) {
+    if (rateControl == get_codec_cqp(codec))     return _T("cqp");
+    if (rateControl == get_codec_cbr(codec))     return _T("cbr");
+    if (rateControl == get_codec_vbr(codec))     return _T("vbr");
+    if (rateControl == get_codec_vbr_lat(codec)) return _T("vbr-lat");
+    if (rateControl == get_codec_qvbr(codec))    return _T("qvbr");
+    if (rateControl == get_codec_hqvbr(codec))   return _T("vbrhq");
+    if (rateControl == get_codec_hqcbr(codec))   return _T("cbrhq");
+    return _T("unknown");
+}
+
 struct VCECodecParam {
     int nProfile;
     int nTier;
@@ -629,6 +687,29 @@ struct VCEFilterParam {
     bool operator!=(const VCEFilterParam& x) const;
 };
 
+// --dynamic-rc 指定範囲のレート制御パラメータ
+// フィールド名は QSVEnc の QSVRCParam / NVEnc の NVEncRCParam と揃える。
+// 特に範囲4項目 (start/end/startTime/endTime) は共通ファイル rgy_parallel_enc.cpp の
+// ゾーン補正コードがそのまま噛む名前なので変更しないこと。
+struct VCERCParam {
+    int start;        // フレーム番号範囲の開始。-1=未指定
+    int end;          // フレーム番号範囲の終了 (両端閉区間)。-1=未指定 (終端まで)
+    double startTime; // 表示時刻範囲の開始(秒、半開区間)。負=未指定
+    double endTime;   // 表示時刻範囲の終了(秒、半開区間)。負=未指定
+    int rateControl;  // AMF RCメソッド。パース中はH264ベースの値、後処理後はコーデック固有値
+    int nBitrate;     // ターゲットビットレート(kbps)。0=未指定
+    int nMaxBitrate;  // ピークビットレート上限(kbps)。0=未指定
+    int qvbrLevel;    // QVBR品質レベル。-1=未指定
+    RGYQPSet qp;      // CQP用QP
+
+    VCERCParam();
+    // レート制御モード名はコーデックで値が異なるため、printにはコーデックを渡す
+    tstring print(RGY_CODEC codec) const;
+    bool operator==(const VCERCParam &x) const;
+    bool operator!=(const VCERCParam &x) const;
+};
+tstring printParams(RGY_CODEC codec, const std::vector<VCERCParam> &dynamicRC);
+
 struct VCEParam {
     VideoInfo input;              //入力する動画の情報
     RGYParamInput inprm;
@@ -663,6 +744,9 @@ struct VCEParam {
     bool    bTimerPeriodTuning;
 
     RGYQPSet qp;
+
+    // --dynamic-rc による区間ごとのレート制御切り替え範囲
+    std::vector<VCERCParam> dynamicRC;
 
     std::optional<bool> deblockFilter;
     std::optional<bool> enableSkipFrame;

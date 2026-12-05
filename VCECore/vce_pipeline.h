@@ -2253,16 +2253,24 @@ protected:
     std::atomic<int64_t> m_submitTimeNs;
     bool m_submitTimeReported;
     const bool m_statisticsFeedback;
+    // --dynamic-rc ゾーン判定用 (VCECore::m_dynamicRC を参照。タスク生成前に検証済み)
+    std::vector<VCERCParam>& m_dynamicRC;
+    // VCECoreへ新コンポーネント生成を依頼するコールバック (旧コンポーネントの破棄もVCECore側で行う)
+    std::function<RGY_ERR(const VCERCParam *, amf::AMFComponentPtr &)> m_replaceEncoder;
+    // 現在適用中のRCゾーンインデックス (-1 = 基本設定)
+    int m_appliedDynamicRC;
     static constexpr size_t INPUT_QUEUE_DEPTH = 6;
 public:
     PipelineTaskAMFEncode(
         amf::AMFComponentPtr enc, RGY_CODEC encCodec, AMFParams& encParams, amf::AMFContextPtr context, int outMaxQueueSize,
-        RGYTimecode *timecode, RGYTimestamp *encTimestamp, rgy_rational<int> outputTimebase, const RGYHDR10Plus *hdr10plus, const DOVIRpu *doviRpu, bool statisticsFeedback, std::shared_ptr<RGYLog> log)
+        RGYTimecode *timecode, RGYTimestamp *encTimestamp, rgy_rational<int> outputTimebase, const RGYHDR10Plus *hdr10plus, const DOVIRpu *doviRpu, bool statisticsFeedback, std::shared_ptr<RGYLog> log,
+        std::function<RGY_ERR(const VCERCParam *, amf::AMFComponentPtr &)> replaceEncoder, std::vector<VCERCParam> &dynamicRC)
         : PipelineTaskEncodeCommon(PipelineTaskType::AMFENC, context, outMaxQueueSize, encCodec, timecode, encTimestamp, outputTimebase, hdr10plus, doviRpu, log),
         m_encoder(enc), m_encParams(encParams), m_bitStreamOut(),
         m_outputThread(), m_abortOutput(false), m_outputFinished(false), m_outputStatus(RGY_ERR_NONE), m_outputMutex(), m_outputQueue(), m_drainSent(false),
         m_inputThread(), m_abortInput(false), m_inputStatus(RGY_ERR_NONE), m_inputMutex(), m_inputCv(), m_inputQueue(),
-        m_inputBusy(false), m_submitTimeNs(0), m_submitTimeReported(false), m_statisticsFeedback(statisticsFeedback) {
+        m_inputBusy(false), m_submitTimeNs(0), m_submitTimeReported(false), m_statisticsFeedback(statisticsFeedback),
+        m_dynamicRC(dynamicRC), m_replaceEncoder(std::move(replaceEncoder)), m_appliedDynamicRC(-1) {
         PrintMes(RGY_LOG_DEBUG, _T("AMF statistics feedback for average QP: %s\n"), m_statisticsFeedback ? _T("enabled") : _T("disabled"));
     };
     virtual ~PipelineTaskAMFEncode() {
@@ -2407,6 +2415,124 @@ public:
         });
     }
 
+    // 指定フレームが所属する --dynamic-rc ゾーンのインデックスを返す (-1 = 非該当 = 基本設定)。
+    // 時刻指定は半開区間 [startTime, endTime)、フレーム番号指定は両端閉区間 [start, end]。
+    // 走査は先勝ち (ソートなし、QSVEnc/NVEncと同じ)。
+    // ptsは surfEncodeIn->timestamp() (m_outputTimebase基準)、
+    // inputFrameIdはVPP前基準 (QSVEnc準拠)。
+    int getDynamicRCIndex(const int inputFrameId, const int64_t pts) const {
+        if (m_dynamicRC.empty()) {
+            return -1;
+        }
+        const double timeSec = pts * (double)m_outputTimebase.n() / (double)m_outputTimebase.d();
+        for (int i = 0; i < (int)m_dynamicRC.size(); i++) {
+            const auto& prm = m_dynamicRC[i];
+            if (prm.startTime >= 0.0 || prm.endTime >= 0.0) {
+                // 時刻指定: [startTime, endTime) 半開区間
+                const double start = (prm.startTime < 0.0) ? 0.0 : prm.startTime;
+                const double end = (prm.endTime < 0.0) ? std::numeric_limits<double>::max() : prm.endTime;
+                if (start <= timeSec && timeSec < end) {
+                    return i;
+                }
+            } else {
+                // フレーム番号指定: [start, end] 両端閉区間 (end省略は終端まで)
+                const int end = (prm.end < 0) ? std::numeric_limits<int>::max() : prm.end;
+                if (prm.start <= inputFrameId && inputFrameId <= end) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // --dynamic-rc ゾーン境界でエンコーダコンポーネントを作り直す (sendFrame内で同期完了させる)。
+    // ここで同期完了させる理由: ドライバーループは sendFrame が RGY_ERR_NONE を返さない場合、
+    // 投入したフレームを再投入しないため、境界フレームを保持したまま MORE_SURFACE を戻すと
+    // フレーム紛失になる (設計書 §4.3.3)。QSVEnc/NVEnc もいずれも同期再起動。
+    // 遮断中 (旧エンコーダのドレイン完了まで) は checkAbort() が評価されないため、
+    // 中止応答が遅れる点だけリスクとして維持する (設計書 §6-6)。
+    RGY_ERR restartEncoder(const int targetDynamicRC, const int inputFrameId, const int64_t pts) {
+        const int prevRC = m_appliedDynamicRC;
+#if defined(__linux__)
+        // 入力スレッドの排水待ち: 既存ドレイン経路と同じ条件 (キュー空 + 投入中なし)。
+        // 境界フレームより前のフレームが非同期投入されている可能性があるため、
+        // 全部旧エンコーダに投入し終わるまで待つ。
+        for (;;) {
+            bool inputPending = false;
+            {
+                std::lock_guard<std::mutex> lock(m_inputMutex);
+                if (m_inputStatus != RGY_ERR_NONE) {
+                    return m_inputStatus.load();
+                }
+                inputPending = !m_inputQueue.empty() || m_inputBusy;
+            }
+            if (!inputPending) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+#endif
+        // 旧コンポーネントのドレイン (AMF_INPUT_FULLの間リトライ、既存ドレイン経路と同じ扱い)。
+        // 出力スレッドは QueryOutput を AMF_EOF まで続け、全ビットストリームを m_outputQueue に
+        // 積み、終了時に m_outputFinished=true を立てる (既存機構をそのまま使う)。
+        for (;;) {
+            AMF_RESULT ar = AMF_OK;
+            try {
+                ar = m_encoder->Drain();
+            } catch (...) {
+                PrintMes(RGY_LOG_ERROR, _T("Fatal error when draining encoder for dynamic-rc switch.\n"));
+                return RGY_ERR_DEVICE_FAILED;
+            }
+            if (ar == AMF_INPUT_FULL) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            if (ar != AMF_OK) {
+#if ENABLE_PROBE_BUILD
+                rgy_probe::remember_failure(rgy_probe::failure("encode_failed", "AMFComponent::Drain(dynamic-rc)",
+                    static_cast<int>(ar), rgy_probe::utf8(AMFRetString(ar))));
+#endif
+                return err_to_rgy(ar);
+            }
+            break;
+        }
+        // 出力スレッドの回収待ちとエラー判定。
+        // 正常系は RGY_ERR_NONE または RGY_ERR_MORE_DATA (EOF。出力スレッドはEOFをMORE_DATAとして格納する)。
+        // それ以外のエラーはそのまま伝播してエンコード終了させる (リセットしてはならない。
+        // 最終ドレイン経路が m_outputStatus をそのまま返すのと同じ理由)。
+        while (!m_outputFinished) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto outputStatus = m_outputStatus.load();
+        if (outputStatus != RGY_ERR_NONE && outputStatus != RGY_ERR_MORE_DATA) {
+            return outputStatus;
+        }
+        // スレッド状態のリセット (startOutputThread()は joinable() を見るため必ず join してから)。
+        // m_outputFinished は std::atomic<bool> なのでポーリング待機で取りこぼしはない。
+        if (m_outputThread.joinable()) {
+            m_outputThread.join();
+        }
+        m_outputFinished = false;
+        m_outputStatus = RGY_ERR_NONE;
+        m_drainSent = false;
+        // 新コンポーネントの生成 (旧コンポーネントの破棄はVCECore側のコールバック内で行い、
+        // 二重破棄を避ける)。失敗したらエラーを返してエンコード終了 (QSVEncの再起動失敗扱いと同じ)。
+        amf::AMFComponentPtr newEnc;
+        const auto sts = m_replaceEncoder((targetDynamicRC >= 0) ? &m_dynamicRC[targetDynamicRC] : nullptr, newEnc);
+        if (sts != RGY_ERR_NONE) {
+            PrintMes(RGY_LOG_ERROR, _T("Failed to replace encoder component for dynamic-rc switch.\n"));
+            return sts;
+        }
+        // 切り替え: 境界フレームは以降の通常経路で新コンポーネントへ投入される
+        // (新コンポーネントの先頭フレームは自動的にIDRになる)
+        m_encoder = newEnc;
+        m_appliedDynamicRC = targetDynamicRC;
+        startOutputThread();
+        PrintMes(RGY_LOG_DEBUG, _T("AMFENC: dynamic-rc switch at inputFrameId=%d, pts=%lld, rc index %d -> %d\n"),
+            inputFrameId, (long long)pts, prevRC, targetDynamicRC);
+        return RGY_ERR_NONE;
+    }
+
     RGY_ERR submitSurface(amf::AMFSurfacePtr pSurface) {
         for (;;) {
             if (m_abortInput) return RGY_ERR_ABORTED;
@@ -2502,6 +2628,17 @@ public:
             const int64_t pts = surfEncodeIn->timestamp();
             const int64_t duration = surfEncodeIn->duration();
             const auto inputFrameId = surfEncodeIn->inputFrameId();
+            // --dynamic-rc ゾーン境界チェック: ゾーンが変わったら境界フレームを投入する前に
+            // エンコーダコンポーネントを再起動する (同期完了させる。restartEncoderのコメント参照)
+            if (!m_dynamicRC.empty()) {
+                const int targetRC = getDynamicRCIndex(inputFrameId, pts);
+                if (targetRC != m_appliedDynamicRC) {
+                    const auto sts = restartEncoder(targetRC, inputFrameId, pts);
+                    if (sts != RGY_ERR_NONE) {
+                        return sts;
+                    }
+                }
+            }
             pSurface = surfEncodeIn->detachSurface();
             //現状VCEはインタレをサポートしないので、強制的にプログレとして処理する
             pSurface->SetFrameType(amf::AMF_FRAME_PROGRESSIVE);

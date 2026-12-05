@@ -3953,6 +3953,10 @@ RGY_ERR VCECore::initEncoder(VCEParam *prm) {
         }
     }
 
+    // --dynamic-rc ゾーンの検証と正規化 (内部でデバイス能力を再取得し、m_dynamicRC を充填する)
+    // 基本RC/PA検証の直後・パイプライン構築の前がタイミング
+    CheckDynamicRCParams(prm);
+
     if (prm->codec == RGY_CODEC_HEVC && prm->codecParam[prm->codec].nTier == AMF_VIDEO_ENCODER_HEVC_TIER_HIGH) {
         if (prm->codecParam[prm->codec].nLevel != 0
             && !is_avail_high_tier_hevc(prm->codecParam[prm->codec].nLevel)) {
@@ -4293,6 +4297,10 @@ RGY_ERR VCECore::initEncoder(VCEParam *prm) {
         PrintMes(RGY_LOG_ERROR, _T("Failed to find AMF_PARAM_ENCODER_USAGE.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
+    // --dynamic-rc 再起動用のスナップショット:
+    // パラメータ組み立て完了 (3段Apply直前) の時点コピーを保持する。
+    // 再起動時はこのコピーにRCオーバーライドを適用して新コンポーネントに適用する
+    m_paramsBase = m_params;
     // Usage is preset that will set many parameters
     m_params.Apply(m_pEncoder, AMF_PARAM_ENCODER_USAGE, m_pLog.get());
     PrintMes(RGY_LOG_DEBUG, _T("pushed usage params.\n"));
@@ -4312,6 +4320,185 @@ RGY_ERR VCECore::initEncoder(VCEParam *prm) {
         return err_to_rgy(res);
     }
     PrintMes(RGY_LOG_DEBUG, _T("initalized encoder.\n"));
+    return RGY_ERR_NONE;
+}
+
+// --dynamic-rc ゾーンの検証と正規化。
+// 無効なゾーンは m_dynamicRC に含めない (その範囲のフレームは基本設定でエンコードされる)。
+// AMFにはストリーム中のパラメータ再反映APIがなく、ゾーン切り替えはエンコーダコンポーネント
+// の作り直しで行うため、ここで事前検証してストリーム中のInit失敗を避ける。
+// ソートは行わない (先勝ちセマンティクス、QSVEnc/NVEncと同じ)。
+void VCECore::CheckDynamicRCParams(VCEParam *prm) {
+    m_dynamicRC.clear();
+    if (prm->dynamicRC.empty()) {
+        return;
+    }
+
+    amf::AMFCapsPtr encoderCaps;
+    if (m_pEncoder == nullptr || m_pEncoder->GetCaps(&encoderCaps) != AMF_OK) {
+        // ここで能力が取得できなければ基本のInitも失敗するため、ゾーン全部を無効化して続行する方が安全
+        PrintMes(RGY_LOG_WARN, _T("Failed to get encoder capabilities, --dynamic-rc disabled.\n"));
+        return;
+    }
+    bool preAnalysisSupported = false;
+    encoderCaps->GetProperty(AMF_PARAM_CAP_PRE_ANALYSIS(prm->codec), &preAnalysisSupported);
+    const int encBitDepth = GetEncoderBitdepth(prm);
+    int maxBitrate = 0;
+    encoderCaps->GetProperty(AMF_PARAM_CAP_MAX_BITRATE(prm->codec), &maxBitrate);
+    maxBitrate /= 1000;
+
+    // RCメソッドのデバイス対応状況 (列挙値はコーデックごとに異なるためデバイス側の列挙で判定する)
+    const amf::AMFPropertyInfo *props = nullptr;
+    m_pEncoder->GetPropertyInfo(AMF_PARAM_RATE_CONTROL_METHOD(prm->codec), &props);
+
+    for (const auto &origZone : prm->dynamicRC) {
+        auto zone = origZone;
+        bool rcSupported = false;
+        if (props != nullptr) {
+            for (auto penum = props->pEnumDescription; penum->name; penum++) {
+                if (penum->value == zone.rateControl) {
+                    rcSupported = true;
+                    break;
+                }
+            }
+        }
+        if (!rcSupported) {
+            PrintMes(RGY_LOG_WARN, _T("--dynamic-rc: %s mode is not supported on this device, range disabled.\n"),
+                get_dynamic_rc_mode_name(prm->codec, zone.rateControl));
+            continue;
+        }
+        if (zone.rateControl == get_codec_qvbr(prm->codec)) {
+            // qvbrLevelの範囲検証 (基本RCには上限チェックがないためゾーン側で明示する)
+            if (zone.qvbrLevel < 0 || zone.qvbrLevel > 51) {
+                PrintMes(RGY_LOG_WARN, _T("--dynamic-rc: QVBR level should be in range of 0 - 51 (%d specified), range disabled.\n"),
+                    zone.qvbrLevel);
+                continue;
+            }
+            if (!preAnalysisSupported || encBitDepth > 8) {
+                // 基本RCはエラー終了するが、ゾーンだけのためにエンコード全体は落とさない
+                // (QSVEncの「非対応ゾーンは警告して無効化」方針に揃える)
+                PrintMes(RGY_LOG_WARN, _T("--dynamic-rc: qvbr mode requires pre-analysis which is not supported on this device (%d bit depth), range disabled.\n"),
+                    encBitDepth);
+                continue;
+            }
+        } else if (zone.rateControl == get_codec_hqvbr(prm->codec) || zone.rateControl == get_codec_hqcbr(prm->codec)) {
+            if (!preAnalysisSupported || encBitDepth > 8) {
+                // 基本RCと同じ挙動: vbr/cbrへフォールバック
+                if (zone.rateControl == get_codec_hqvbr(prm->codec)) {
+                    zone.rateControl = get_codec_vbr(prm->codec);
+                    PrintMes(RGY_LOG_WARN, _T("--dynamic-rc: vbrhq mode switching to vbr mode, as vbrhq mode requires pre-analysis which is not supported on this device!\n"));
+                } else {
+                    zone.rateControl = get_codec_cbr(prm->codec);
+                    PrintMes(RGY_LOG_WARN, _T("--dynamic-rc: cbrhq mode switching to cbr mode, as cbrhq mode requires pre-analysis which is not supported on this device!\n"));
+                }
+            }
+        }
+        // ビットレート クランプ (基本RCと同じ)。デバイス最大値が取得できない (0) 場合はクランプしない
+        if (maxBitrate > 0) {
+            if (zone.nBitrate > maxBitrate) {
+                PrintMes(RGY_LOG_WARN, _T("--dynamic-rc: Max supported %s bitrate on this platform is %d (%d specified).\n"),
+                    CodecToStr(prm->codec).c_str(), maxBitrate, zone.nBitrate);
+                zone.nBitrate = maxBitrate;
+                zone.nMaxBitrate = maxBitrate;
+            }
+            if (zone.nMaxBitrate > maxBitrate) {
+                PrintMes(RGY_LOG_WARN, _T("--dynamic-rc: Max supported %s bitrate on this platform is %d (%d specified).\n"),
+                    CodecToStr(prm->codec).c_str(), maxBitrate, zone.nMaxBitrate);
+                zone.nMaxBitrate = maxBitrate;
+            }
+        }
+        m_dynamicRC.push_back(zone);
+    }
+
+    if (!m_dynamicRC.empty() && m_pLog->getLogLevel(RGY_LOGT_CORE) <= RGY_LOG_DEBUG) {
+        // 検証・正規化後の実効ゾーンをダンプする (QSVEnc/NVEncと同じ)
+        PrintMes(RGY_LOG_DEBUG, _T("DynamicRC:\n%s"), printParams(m_encCodec, m_dynamicRC).c_str());
+    }
+}
+
+// 指定RCゾーン (nullptrなら基本設定) のエンコーダコンポーネントを新規生成して初期化まで行う。
+// --dynamic-rc ゾーン境界到達時に PipelineTaskAMFEncode から呼ばれる (旧コンポーネントの
+// ドレイン完了後が前提)。旧コンポーネントはここで破棄し、成功時 m_pEncoder を新コンポーネントに
+// 更新する。失敗時 m_pEncoder = nullptr (VCECore::Terminate()の二重破棄を避ける)。
+// タスク側は戻り値の newEnc で自前の m_encoder を差し替える。
+RGY_ERR VCECore::replaceEncoderComponent(const VCERCParam *rc, amf::AMFComponentPtr &newEnc) {
+    AMF_RESULT res = AMF_OK;
+
+    // 旧コンポーネントの破棄 (タスク側の m_encoder は呼び出し後に newEnc で差し替えられる)
+    if (m_pEncoder != nullptr) {
+        try {
+            m_pEncoder->Terminate();
+        } catch (...) {
+            PrintMes(RGY_LOG_WARN, _T("Failed to terminate old encoder component on dynamic-rc switch.\n"));
+        }
+        m_pEncoder = nullptr;
+    }
+
+    if (AMF_OK != (res = m_pFactory->CreateComponent(m_dev->context(), codec_rgy_to_enc(m_encCodec), &newEnc))) {
+        PrintMes(RGY_LOG_ERROR, _T("Failed to AMFCreateComponent on dynamic-rc switch: %s.\n"), AMFRetString(res));
+        return err_to_rgy(res);
+    }
+
+    // スナップショット再利用: initEncoder完了時に確保した m_paramsBase をコピーしRCオーバーライドを適用する。
+    // これにより initEncoder() の巨大なパラメータ設定ブロックを二重化せずに済む。
+    AMFParams params = m_paramsBase;
+    const RGY_CODEC codec = m_encCodec;
+    if (rc != nullptr) {
+        params.SetParam(AMF_PARAM_RATE_CONTROL_METHOD(codec), (amf_int64)rc->rateControl);
+        if (rc->rateControl == get_codec_cqp(codec)) {
+            params.SetParam(AMF_PARAM_QP_I(codec), (amf_int64)rc->qp.qpI);
+            params.SetParam(AMF_PARAM_QP_P(codec), (amf_int64)rc->qp.qpP);
+            // AMF_PARAM_QP_BはHEVCだとnullptrを返すためスキップする (基本設定の4088-4090行と同形)
+            if (AMF_PARAM_QP_B(codec) != nullptr) {
+                params.SetParam(AMF_PARAM_QP_B(codec), (amf_int64)rc->qp.qpB);
+            }
+        }
+        // nBitrateが0ならスナップショット値を維持する (基本RCの --qvbr が nBitrate=0 を許すのと同じセマンティクス)
+        if (rc->nBitrate > 0) {
+            params.SetParam(AMF_PARAM_TARGET_BITRATE(codec), (amf_int64)rc->nBitrate * 1000);
+        }
+        if (rc->nMaxBitrate > 0) {
+            params.SetParam(AMF_PARAM_PEAK_BITRATE(codec), (amf_int64)rc->nMaxBitrate * 1000);
+        }
+        if (rc->rateControl == get_codec_qvbr(codec)) {
+            params.SetParam(AMF_PARAM_QVBR_QUALITY_LEVEL(codec), (amf_int64)rc->qvbrLevel);
+        }
+        // PA整合: ゾーンがPA(qvbr/vbrhq/cbrhq)を要求し基本設定でPAが無効ならコピー上で有効化する
+        // (PAの他パラメータはスナップショットに無いのでAMF既定値が使われる)。
+        // 基本設定でPAが有効でもゾーンがPA不要モードなら無効化しない
+        // (AMF上PAはVBR系以外では実質無効なはずなので中途で切らなくてよい)。
+        const bool paRequired = (rc->rateControl == get_codec_qvbr(codec)
+            || rc->rateControl == get_codec_hqvbr(codec)
+            || rc->rateControl == get_codec_hqcbr(codec));
+        if (paRequired) {
+            // 基本PAが無効だとスナップショットのPRE_ANALYSIS_ENABLEは空値 (値がセットされない) なので、
+            // 空値かどうかで基本PAの有無を判定する
+            amf::AMFVariant varPA;
+            bool paEnabledBase = false;
+            if (params.GetParam(AMF_PARAM_PRE_ANALYSIS_ENABLE(codec), static_cast<amf::AMFVariantStruct *>(&varPA)) == RGY_ERR_NONE
+                && varPA.type != amf::AMF_VARIANT_EMPTY) {
+                paEnabledBase = static_cast<amf_bool>(varPA);
+            }
+            if (!paEnabledBase) {
+                params.SetParam(AMF_PARAM_PRE_ANALYSIS_ENABLE(codec), true);
+            }
+        }
+    }
+
+    // initEncoder()と同じ3段Apply (USAGE → STATIC → DYNAMIC)を新コンポーネントへ適用する
+    params.Apply(newEnc, AMF_PARAM_ENCODER_USAGE, m_pLog.get());
+    params.Apply(newEnc, AMF_PARAM_STATIC, m_pLog.get());
+    params.Apply(newEnc, AMF_PARAM_DYNAMIC, m_pLog.get());
+
+    const amf::AMF_SURFACE_FORMAT formatIn = csp_rgy_to_enc(m_encCSP);
+    if (AMF_OK != (res = newEnc->Init(formatIn, m_encWidth, m_encHeight))) {
+        PrintMes(RGY_LOG_ERROR, _T("Failed to initalize encoder on dynamic-rc switch: %s.\n"), AMFRetString(res));
+        newEnc = nullptr;
+        return err_to_rgy(res);
+    }
+    PrintMes(RGY_LOG_DEBUG, _T("initalized encoder on dynamic-rc switch.\n"));
+
+    m_pEncoder = newEnc;
     return RGY_ERR_NONE;
 }
 
@@ -5056,7 +5243,11 @@ RGY_ERR VCECore::initPipeline(VCEParam *prm) {
         }
     }
     if (m_pEncoder) {
-        m_pipelineTasks.push_back(std::make_unique<PipelineTaskAMFEncode>(m_pEncoder, m_encCodec, m_params, m_dev->context(), 1, m_timecode.get(), m_encTimestamp.get(), m_outputTimebase, m_hdr10plus.get(), m_dovirpu.get(), amfNeedsAverageQPStatistics(m_pFileWriter.get(), m_encCodec, m_pLog.get()), m_pLog));
+        // --dynamic-rc 再起動用に、VCECore側へ新コンポーネント生成を依頼するコールバックを渡す
+        auto replaceEnc = [this](const VCERCParam *rc, amf::AMFComponentPtr &newEnc) {
+            return this->replaceEncoderComponent(rc, newEnc);
+        };
+        m_pipelineTasks.push_back(std::make_unique<PipelineTaskAMFEncode>(m_pEncoder, m_encCodec, m_params, m_dev->context(), 1, m_timecode.get(), m_encTimestamp.get(), m_outputTimebase, m_hdr10plus.get(), m_dovirpu.get(), amfNeedsAverageQPStatistics(m_pFileWriter.get(), m_encCodec, m_pLog.get()), m_pLog, replaceEnc, m_dynamicRC));
     } else {
 #if ENABLE_VAAPI
         if (m_encVA) {
@@ -6201,6 +6392,10 @@ void VCECore::PrintEncoderParam() {
 }
 
 tstring VCECore::GetEncoderParam() {
+    // --dynamic-rc 再起動に失敗していると m_pEncoder が nullptr になっていることがある
+    if (m_pEncoder == nullptr) {
+        return _T("");
+    }
     const amf::AMFPropertyStorage *pProperty = m_pEncoder;
 
     auto GetPropertyStr = [pProperty](const wchar_t *pName) {

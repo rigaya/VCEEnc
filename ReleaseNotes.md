@@ -2,6 +2,7 @@
 
 ## 9.24
 
+- Add [--dynamic-rc](./VCEEncC_Options.en.md#--dynamic-rc-rangeparamvalue) to change rate control parameters in a range of input frames or presentation timestamps.
 - Add `hdr2sdr=bt2446a` and `bt2446a-preview` to [--vpp-colorspace](./VCEEncC_Options.en.md#--vpp-colorspace-param1value1param2value2).
 - Speed up [--vpp-kfm](./VCEEncC_Options.en.md#--vpp-kfm-param1value1param2value2).
 - Speed up [--vpp-afs](./VCEEncC_Options.en.md#--vpp-afs-param1value1param2value2).

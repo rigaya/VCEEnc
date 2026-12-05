@@ -177,6 +177,74 @@ bool VCEParamPA::operator!=(const VCEParamPA& x) const {
     return !(*this == x);
 }
 
+VCERCParam::VCERCParam() :
+    start(-1),
+    end(-1),
+    startTime(-1.0),
+    endTime(-1.0),
+    rateControl(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP),
+    nBitrate(0),
+    nMaxBitrate(0),
+    qvbrLevel(-1),
+    // RGYQPSet() は0/0/0になるため、VCEParamと同じ既定値にする
+    // (CQPモードは cqp= サブパラメータでのみ設定されるが、防御的に)
+    qp(VCE_DEFAULT_QPI, VCE_DEFAULT_QPP, VCE_DEFAULT_QPB) {
+};
+
+tstring VCERCParam::print(RGY_CODEC codec) const {
+    TStringStream t;
+    if (startTime >= 0.0 || endTime >= 0.0) {
+        if (startTime >= 0.0) {
+            t << _T("start-time=") << startTime << _T(",");
+        }
+        if (endTime >= 0.0) {
+            t << _T("end-time=") << endTime << _T(",");
+        }
+    } else if (start >= 0) {
+        if (end >= 0) {
+            t << _T("frame=") << start << _T(":") << end;
+        } else {
+            t << _T("frame=") << start << _T(":end");
+        }
+        t << _T(",");
+    }
+    t << get_dynamic_rc_mode_name(codec, rateControl) << _T("=");
+    if (rateControl == get_codec_cqp(codec)) {
+        t << qp.qpI << _T(":") << qp.qpP << _T(":") << qp.qpB;
+    } else if (rateControl == get_codec_qvbr(codec)) {
+        // VCEEncの --qvbr は品質レベル指定 (ビットレートではない)
+        t << qvbrLevel;
+    } else {
+        t << nBitrate;
+    }
+    if (nMaxBitrate != 0) {
+        t << _T(",max-bitrate=") << nMaxBitrate;
+    }
+    return t.str();
+}
+bool VCERCParam::operator==(const VCERCParam &x) const {
+    return start == x.start
+        && end == x.end
+        && startTime == x.startTime
+        && endTime == x.endTime
+        && rateControl == x.rateControl
+        && nBitrate == x.nBitrate
+        && nMaxBitrate == x.nMaxBitrate
+        && qvbrLevel == x.qvbrLevel
+        && qp == x.qp;
+}
+bool VCERCParam::operator!=(const VCERCParam &x) const {
+    return !(*this == x);
+}
+
+tstring printParams(RGY_CODEC codec, const std::vector<VCERCParam> &dynamicRC) {
+    TStringStream t;
+    for (const auto& a : dynamicRC) {
+        t << a.print(codec) << std::endl;
+    }
+    return t.str();
+}
+
 VCEParam::VCEParam() :
     input(),
     inprm(),

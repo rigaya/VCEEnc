@@ -93,6 +93,12 @@ RGY_ERR VCEEncoderVA::init(VCEDeviceVA *dev, const VCEParam *prm, int width, int
     const auto defaultParam = VCEParam();
     // 共通側の init() より前にログを出すため、ここでは引数の log を直接使う。
     m_log = log;
+    // --dynamic-rc は VAAPI バックエンドでは非対応 (QSVEnc qsv_vaapi.cpp と同じ拒否)。
+    // 無視するオプション (--pe等) ではなくエラー終了させる。
+    if (!prm->dynamicRC.empty()) {
+        if (m_log) m_log->write(RGY_LOG_ERROR, RGY_LOGT_DEV, _T("--dynamic-rc is not supported with --backend vaapi.\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
     auto warnUnsupported = [&](const TCHAR *option, const bool changed) {
         if (changed && m_log) m_log->write(RGY_LOG_WARN, RGY_LOGT_DEV,
             _T("WARN: %s is not supported with --backend vaapi, ignored.\n"), option);

@@ -58,6 +58,7 @@
   - [--vbr \<int\>](#--vbr-int)
   - [--vbrhq \<int\> \[H.264/AV1\]](#--vbrhq-int-h264av1)
   - [--qvbr \<int\> \[H.264/AV1\]](#--qvbr-int-h264av1)
+  - [--dynamic-rc &lt;range&gt;,&lt;param&gt;=&lt;value&gt;\[,...\]](#--dynamic-rc-rangeparamvalue)
 - [Other Options for Encoder](#other-options-for-encoder)
   - [-u, --preset](#-u---preset)
   - [--output-depth \<int\>](#--output-depth-int)
@@ -592,6 +593,57 @@ Generally, it is recommended to set the QP value to be I &lt; P &lt; B.
 Set quality level (0-51) for QVBR mode (Quality based VBR).
 
 ```--qvbr <x>``` is short of ```--vbr 0 --qvbr-quality <x>```.
+
+### --dynamic-rc &lt;range&gt;,&lt;param&gt;=&lt;value&gt;[,...]
+Change rate control parameters in the specified range of input frame numbers or presentation timestamps.
+Specify exactly one rate control mode from the parameters below, plus optionally the maximum bitrate and target quality (qvbr-quality).
+
+- **Range parameters**
+  - `start=<int>`, `end=<int>`: specified by input frame number. The range includes both ends: `start <= frame number <= end`. `start` is required, and when `end` is omitted the range extends to the end of the stream. The positional form `<start>:<end>` is equivalent to `start=`/`end=`.
+  - `start-time=<float>`, `end-time=<float>`: specified by presentation time in seconds. The range does not include the end: `start-time <= timestamp < end-time`. An omitted side becomes the beginning or the end of the stream.
+
+  Frame-number and timestamp range parameters cannot be combined within the same `--dynamic-rc`. They can be mixed between multiple `--dynamic-rc` options. When ranges overlap, the `--dynamic-rc` specified first takes precedence.
+
+- **Required parameter**
+  Exactly one of the following parameters must be specified.
+  - [cqp](#--cqp-int-or-intintint)=&lt;int&gt; or cqp=&lt;int&gt;:&lt;int&gt;:&lt;int&gt;
+  - [cbr](#--cbr-int)=&lt;int&gt;
+  - [vbr](#--vbr-int)=&lt;int&gt;
+  - vbr-lat=&lt;int&gt;
+  - [vbrhq](#--vbrhq-int-h264av1)=&lt;int&gt;
+  - [cbrhq](#--cbrhq-int-h264av1)=&lt;int&gt;
+  - [qvbr](#--qvbr-int-h264av1)=&lt;int&gt;
+  - [qvbr-quality](#--qvbr-quality-int)=&lt;int&gt;
+
+- **Additional parameter**
+  - [max-bitrate](#--max-bitrate-int)=&lt;int&gt;
+
+- Notes
+  - The bitrate unit is kbps, same as [--cbr](#--cbr-int) etc.
+  - `qvbr=` and `qvbr-quality=` specify the QVBR quality level (0-51). `qvbr-quality=` keeps the bitrate when combined with `vbr=` etc. (the same relation as [--qvbr-quality](#--qvbr-quality-int) and [--vbr](#--vbr-int)).
+  - Out-of-range changes disable only that zone with a warning (frames in that range are encoded with the base settings).
+    - When an unsupported rate control mode is specified for the device
+    - When the `qvbr` quality level is out of the 0-51 range
+  - `vbrhq`/`cbrhq`/`qvbr` require pre-analysis (--pa). When it is not supported on the device or when encoding with 10bit, `vbrhq`/`cbrhq` zones fall back to `vbr`/`cbr` with a warning, and `qvbr` zones are disabled with a warning.
+  - When a zone boundary is reached the encoder is recreated and the boundary frame is encoded as an IDR frame.
+  - Not available with [--backend vaapi](#--backend-autoamfvaapi-linux) (terminates with an error).
+  - Cannot be combined with file splitting by [--parallel](#--parallel-int-or-string) (parallel encoding is automatically disabled and encoding continues in a single process).
+
+- Examples
+  ```
+  Example 1: Encode with vbr 12000kbps in input frame numbers 3000-3999,
+       encode with cqp 29 in input frame numbers 5000-5999,
+       and encode the other regions with cqp 25.
+    --cqp 25 --dynamic-rc 3000:3999,vbr=12000 --dynamic-rc 5000:5999,cqp=29
+
+  Example 2: Encode with vbr 6000kbps until input frame number 3000,
+       and encode with vbr 12000kbps from input frame number 3000 on.
+    --vbr 6000 --dynamic-rc start=3000,vbr=12000
+
+  Example 3: Encode from presentation time 120.5s to less than 210.0s
+       with vbr 3000kbps (max bitrate 4000kbps).
+    --dynamic-rc start-time=120.5,end-time=210.0,vbr=3000,max-bitrate=4000
+  ```
 
 ## Other Options for Encoder
 

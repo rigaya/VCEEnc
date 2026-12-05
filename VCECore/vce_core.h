@@ -138,6 +138,16 @@ protected:
     virtual RGY_ERR createOpenCLCopyFilterForPreVideoMetric(const VCEParam *inputParam);
     virtual RGY_ERR initChapters(VCEParam *prm);
     virtual RGY_ERR initEncoder(VCEParam *prm);
+    // --dynamic-rc ゾーンの検証と正規化 (デバイス対応チェック・ビットレートクランプ・無効ゾーンの除去)
+    // 有効なゾーンのみ m_dynamicRC に充填する。無効なゾーンは検証済みゾーンから除去される
+    // (その範囲のフレームは基本設定でエンコードされる)。ストリーム中のInit失敗を避けるための事前検証。
+    virtual void CheckDynamicRCParams(VCEParam *prm);
+    // 指定RCゾーン (nullptrなら基本設定) のエンコーダコンポーネントを新規生成して初期化まで行う。
+    // --dynamic-rc ゾーン境界での再起動用 (設計: doc/vceenc_dynamic_rc_design_20261205.md §4.3.4)。
+    // 旧コンポーネント (m_pEncoder) はここで破棄し、成功時 m_pEncoder = newEnc、
+    // 失敗時 m_pEncoder = nullptr (VCECore::Terminate()の二重破棄を避ける)。
+    // タスク側は戻り値の newEnc で自前の m_encoder を差し替える。
+    virtual RGY_ERR replaceEncoderComponent(const VCERCParam *rc, amf::AMFComponentPtr &newEnc);
     virtual RGY_ERR initPowerThrottoling(VCEParam *prm);
     virtual RGY_ERR initSSIMCalc(VCEParam *prm);
     virtual RGY_ERR initPipeline(VCEParam *prm);
@@ -228,6 +238,13 @@ protected:
     std::future<RGY_ERR> m_thOutput;
 
     AMFParams m_params;
+    // initEncoder()の3段Apply直前の m_params スナップショット。
+    // --dynamic-rc 再起動時はこれをコピーしてRCオーバーライドを適用する
+    // (実行中の m_params への周回変更 (H264のPICTURE_STRUCTURE等) は影響しない)
+    AMFParams m_paramsBase;
+    // 検証済みの --dynamic-rc ゾーン (CheckDynamicRCParams()が充填)。
+    // PipelineTaskAMFEncode はこのベクターを参照してゾーン判定を行う
+    std::vector<VCERCParam> m_dynamicRC;
 
     std::vector<std::unique_ptr<PipelineTask>> m_pipelineTasks;
 
