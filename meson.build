@@ -684,6 +684,8 @@ vcecore_sources = files(
   'VCECore/rgy_filter_clahe.cpp',
   'VCECore/rgy_filter_dehaze.cpp',
   'VCECore/rgy_filter_deflicker.cpp',
+  'VCECore/rgy_filter_autolevels.cpp',
+  'VCECore/rgy_filter_autolevels_core.cpp',
   'VCECore/rgy_filter_stab.cpp',
   'VCECore/rgy_filter_colorfix.cpp',
   'VCECore/rgy_filter_ivtc.cpp',
