@@ -883,7 +883,6 @@ std::pair<RGY_ERR, VideoInfo> VCECore::GetOutputVideoInfo() {
         info.srcWidth = info.dstWidth = m_encVA->width();
         info.srcHeight = info.dstHeight = m_encVA->height();
         info.videoDelay = m_encVA->videoDelay();
-        info.hevcConformanceWindow = (m_encCodec == RGY_CODEC_HEVC);
         info.fpsN = m_encFps.n();
         info.fpsD = m_encFps.d();
         info.sar[0] = m_sar.n();
@@ -977,8 +976,21 @@ RGY_ERR VCECore::initOutput(VCEParam *inputParams) {
         muxerCmdline = trim(gen_cmd(inputParams, false, RGYDisableGenCmdFlags::FilePath | RGYDisableGenCmdFlags::CtrlPrms | RGYDisableGenCmdFlags::InputPrms));
     }
 
+    // VA-API backend 特有の補正を RGYOutput 側へ渡す。
+    // (映像自身の情報ではなく、エンコーダが出力したビットストリームの癖なので
+    //  VideoInfo ではなく RGYOutputEncoderPrm で渡す)
+    //  - HEVC : SPS が符号化ブロック境界まで拡張されている → conformance window を BSF で後付け
+    //  - H.264: mesa radeonsi の packed header 解析ハング回避のため、SPS の色記述・SAR を
+    //           エンコーダに設定していない (RGYEncoderVA::init) → h264_metadata BSF で後付け
+    RGYOutputEncoderPrm encPrm;
+    if (m_backend == VCEBackend::VAAPI) {
+        encPrm.hevcConformanceWindow = (m_encCodec == RGY_CODEC_HEVC);
+        encPrm.deferSpsVuiToBsf = (m_encCodec == RGY_CODEC_H264);
+    }
+
     err = initWriters(m_pFileWriter, m_pFileWriterListAudio, m_pFileReader, m_AudioReaders,
         &inputParams->common, &inputParams->input, &inputParams->ctrl, outputVideoInfo,
+        encPrm,
         m_trimParam, m_outputTimebase, m_Chapters, m_hdrseiOut.get(), m_hdr10plus.get(), m_dovirpu.get(), m_encTimestamp.get(), false, false, false, 0,
         m_repeatHeaders ? INSERT_HEADER_SPS_PPS : 0,
         muxerCmdline, m_poolPkt.get(), m_poolFrame.get(), m_pStatus, m_pPerfMonitor, m_pLog);
