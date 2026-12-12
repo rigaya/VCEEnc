@@ -84,6 +84,7 @@ resource_specs = [
   ['rgy_filter_dehaze_cl', '../VCECore/rgy_filter_dehaze.cl', 'VCECore_rgy_filter_dehaze_cl'],
   ['rgy_filter_deflicker_cl', '../VCECore/rgy_filter_deflicker.cl', 'VCECore_rgy_filter_deflicker_cl'],
   ['rgy_filter_autolevels_cl', '../VCECore/rgy_filter_autolevels.cl', 'VCECore_rgy_filter_autolevels_cl'],
+  ['rgy_filter_hdr10plus_gen_cl', '../VCECore/rgy_filter_hdr10plus_gen.cl', 'VCECore_rgy_filter_hdr10plus_gen_cl'],
   ['rgy_filter_stab_cl', '../VCECore/rgy_filter_stab.cl', 'VCECore_rgy_filter_stab_cl'],
   ['rgy_filter_colorfix_cl', '../VCECore/rgy_filter_colorfix.cl', 'VCECore_rgy_filter_colorfix_cl'],
   ['rgy_filter_ivtc_cl', '../VCECore/rgy_filter_ivtc.cl', 'VCECore_rgy_filter_ivtc_cl'],

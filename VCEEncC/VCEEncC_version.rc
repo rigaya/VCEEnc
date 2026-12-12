@@ -68,6 +68,7 @@ RGY_FILTER_CHROMASHIFT_CL   EXE_DATA DISCARDABLE "..\\VCECore\\rgy_filter_chroma
 RGY_FILTER_DEBLOCK_CL       EXE_DATA DISCARDABLE "..\\VCECore\\rgy_filter_deblock.cl"
 RGY_FILTER_DEFLICKER_CL     EXE_DATA DISCARDABLE "..\\VCECore\\rgy_filter_deflicker.cl"
 RGY_FILTER_AUTOLEVELS_CL     EXE_DATA DISCARDABLE "..\\VCECore\\rgy_filter_autolevels.cl"
+RGY_FILTER_HDR10PLUS_GEN_CL EXE_DATA DISCARDABLE "..\\VCECore\\rgy_filter_hdr10plus_gen.cl"
 RGY_FILTER_STAB_CL          EXE_DATA DISCARDABLE "..\\VCECore\\rgy_filter_stab.cl"
 RGY_FILTER_COLORFIX_CL      EXE_DATA DISCARDABLE "..\\VCECore\\rgy_filter_colorfix.cl"
 RGY_FILTER_DEHALO_CL        EXE_DATA DISCARDABLE "..\\VCECore\\rgy_filter_dehalo.cl"

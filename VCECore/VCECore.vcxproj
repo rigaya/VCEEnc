@@ -366,6 +366,12 @@
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">true</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="rgy_hdr10plus_gen.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="rgy_ini.cpp" />
     <ClCompile Include="rgy_input_avcodec.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">true</ExcludedFromBuild>
@@ -715,6 +721,12 @@
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">true</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="rgy_filter_hdr10plus_gen.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">true</ExcludedFromBuild>
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="rgy_filter_autolevels_core.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">true</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">true</ExcludedFromBuild>
@@ -997,6 +1009,7 @@
     <ClInclude Include="rgy_filter_yadif.h" />
     <ClInclude Include="rgy_frame.h" />
     <ClInclude Include="rgy_hdr10plus.h" />
+    <ClInclude Include="rgy_hdr10plus_gen.h" />
     <ClInclude Include="rgy_ini.h" />
     <ClInclude Include="rgy_input_avcodec.h" />
     <ClInclude Include="rgy_input_avi.h" />
@@ -1056,6 +1069,7 @@
     <ClInclude Include="rgy_filter_deblock.h" />
     <ClInclude Include="rgy_filter_deflicker.h" />
     <ClInclude Include="rgy_filter_autolevels.h" />
+    <ClInclude Include="rgy_filter_hdr10plus_gen.h" />
     <ClInclude Include="rgy_filter_autolevels_core.h" />
     <ClInclude Include="rgy_filter_stab.h" />
     <ClInclude Include="rgy_filter_colorfix.h" />
@@ -1145,6 +1159,7 @@
     <None Include="rgy_filter_deblock.cl" />
     <None Include="rgy_filter_deflicker.cl" />
     <None Include="rgy_filter_autolevels.cl" />
+    <None Include="rgy_filter_hdr10plus_gen.cl" />
     <None Include="rgy_filter_stab.cl" />
     <None Include="rgy_filter_colorfix.cl" />
     <None Include="rgy_filter_dehalo.cl" />

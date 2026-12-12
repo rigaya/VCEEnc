@@ -153,6 +153,9 @@
     <ClCompile Include="rgy_hdr10plus.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
+    <ClCompile Include="rgy_hdr10plus_gen.cpp">
+      <Filter>ソース ファイル</Filter>
+    </ClCompile>
     <ClCompile Include="rgy_status.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
@@ -256,6 +259,9 @@
       <Filter>ソース ファイル</Filter>
     </ClCompile>
     <ClCompile Include="rgy_filter_autolevels.cpp">
+      <Filter>ソース ファイル</Filter>
+    </ClCompile>
+    <ClCompile Include="rgy_filter_hdr10plus_gen.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
     <ClCompile Include="rgy_filter_autolevels_core.cpp">
@@ -689,6 +695,9 @@
     <ClInclude Include="rgy_hdr10plus.h">
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>
+    <ClInclude Include="rgy_hdr10plus_gen.h">
+      <Filter>ヘッダー ファイル</Filter>
+    </ClInclude>
     <ClInclude Include="rgy_cmd.h">
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>
@@ -792,6 +801,9 @@
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>
     <ClInclude Include="rgy_filter_autolevels.h">
+      <Filter>ヘッダー ファイル</Filter>
+    </ClInclude>
+    <ClInclude Include="rgy_filter_hdr10plus_gen.h">
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>
     <ClInclude Include="rgy_filter_autolevels_core.h">
@@ -1154,6 +1166,9 @@
       <Filter>ソース ファイル</Filter>
     </None>
     <None Include="rgy_filter_autolevels.cl">
+      <Filter>ソース ファイル</Filter>
+    </None>
+    <None Include="rgy_filter_hdr10plus_gen.cl">
       <Filter>ソース ファイル</Filter>
     </None>
     <None Include="rgy_filter_stab.cl">

@@ -102,6 +102,7 @@
 #include "rgy_filter_deblock.h"
 #include "rgy_filter_deflicker.h"
 #include "rgy_filter_autolevels.h"
+#include "rgy_filter_hdr10plus_gen.h"
 #include "rgy_filter_stab.h"
 #include "rgy_filter_colorfix.h"
 #include "rgy_filter_dehalo.h"
@@ -967,8 +968,8 @@ RGY_ERR VCECore::initOutput(VCEParam *inputParams) {
         outputVideoInfo.sar[1] = sar.second;
     }
 
-    auto require_repeat_headers = [this]() {
-        return m_hdr10plus || m_hdr10plusMetadataCopy || m_dovirpuMetadataCopy || (m_hdrseiOut && m_hdrseiOut->gen_nal().size() > 0);
+    auto require_repeat_headers = [this, inputParams]() {
+        return m_hdr10plus || m_hdr10plusMetadataCopy || inputParams->common.hdr10plusGen || m_dovirpuMetadataCopy || (m_hdrseiOut && m_hdrseiOut->gen_nal().size() > 0);
     };
     m_repeatHeaders = inputParams->repeatHeaders || require_repeat_headers();
 
@@ -1479,6 +1480,10 @@ RGY_ERR VCECore::initFilters(VCEParam *inputParam) {
         return RGY_ERR_UNSUPPORTED;
     }
 
+    if (inputParam->common.hdr10plusGen && !m_dev->cl()) {
+        PrintMes(RGY_LOG_ERROR, _T("--dhdr10-gen requires OpenCL.\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
     std::vector<VppType> filterPipeline = InitFiltersCreateVppList(inputParam, cspConvRequired, cropRequired, resizeRequired);
     if (filterPipeline.size() == 0) {
         PrintMes(RGY_LOG_DEBUG, _T("No filters required.\n"));
@@ -1748,6 +1753,7 @@ std::vector<VppType> VCECore::CreateVppFilterOrder(const VCEParam *inputParam, c
     if (inputParam->vpp.pad.enable)        filterPipeline.push_back(VppType::CL_PAD);
     if (inputParam->vppamf.frc.enable)     filterPipeline.push_back(VppType::AMF_FRC);
     if (inputParam->vpp.overlay.size() > 0)  filterPipeline.push_back(VppType::CL_OVERLAY);
+    if (inputParam->common.hdr10plusGen) filterPipeline.push_back(VppType::CL_HDR10PLUS_GEN);
 
     return filterPipeline;
 }
@@ -3176,6 +3182,28 @@ RGY_ERR VCECore::AddFilterOpenCL(std::vector<std::unique_ptr<RGYFilter>>&clfilte
         //パラメータ情報を更新
         m_pLastFilterParam = std::dynamic_pointer_cast<RGYFilterParam>(param);
         //入力フレーム情報を更新
+        inputFrame = param->frameOut;
+        m_encFps = param->baseFps;
+        return RGY_ERR_NONE;
+    }
+    if (vppType == VppType::CL_HDR10PLUS_GEN) {
+        amf::AMFContext::AMFOpenCLLocker locker(m_dev->context());
+        auto filter = std::make_unique<RGYFilterHdr10plusGen>(m_dev->cl());
+        auto param = std::make_shared<RGYFilterParamHdr10plusGen>();
+        // エンコーダが出力するVUIで判定・換算する。InitFilters()でm_encVUIを決めるのと同じ手順。
+        param->vui = inputParam->common.out_vui;
+        param->vui.apply_auto(vuiInfo, inputFrame.height);
+        param->sampleBitDepth = std::min<int>(RGY_CSP_BIT_DEPTH[inputFrame.csp], GetEncoderBitdepth(inputParam));
+        param->frameIn = inputFrame;
+        param->frameOut = inputFrame;
+        param->baseFps = m_encFps;
+        param->bOutOverwrite = false;
+        auto sts = filter->init(param, m_pLog);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        clfilters.push_back(std::move(filter));
+        m_pLastFilterParam = param;
         inputFrame = param->frameOut;
         m_encFps = param->baseFps;
         return RGY_ERR_NONE;
@@ -5586,6 +5614,9 @@ RGY_ERR VCECore::init(VCEParam *prm) {
     RGY_ERR ret = initLog(prm);
     if (ret != RGY_ERR_NONE) {
         PrintMes(RGY_LOG_ERROR, _T("Failed to initalize logger: %s"), get_err_mes(ret));
+        return ret;
+    }
+    if ((ret = rgy_hdr10plus_gen_check(prm->common, prm->codec, *m_pLog)) != RGY_ERR_NONE) {
         return ret;
     }
 
