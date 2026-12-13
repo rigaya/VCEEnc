@@ -1,8 +1,20 @@
 # VCEEnc Release Notes
 
-## 9.24
+## 9.25
 
 - Add [--dynamic-rc](./VCEEncC_Options.en.md#--dynamic-rc-rangeparamvalue) to change rate control parameters in a range of input frames or presentation timestamps.
+- Add [--vpp-autolevels](./VCEEncC_Options.en.md#--vpp-autolevels-param1value1param2value2) to adjust levels and gamma from luminance statistics of nearby frames.
+- Add [--dhdr10-gen](./VCEEncC_Options.en.md#--dhdr10-gen-hevc-av1) to generate HDR10+ metadata from each output frame.
+- Add [--video-disp-rotation](./VCEEncC_Options.en.md#--video-disp-rotation-autoclearint) to set display rotation metadata without rotating pixels.
+- On VA-API H.264, avoid a hang in older Mesa when the SPS contains both color description and [--sar](./VCEEncC_Options.en.md#--sar-intint), by applying those fields with a bitstream filter instead of the encoder. ([--backend](./VCEEncC_Options.en.md#--backend-autoamfvaapi-linux))
+- Fix HDR10+ metadata being attached to the previous access unit when [--aud](./VCEEncC_Options.en.md#--aud) is enabled.
+- Fix [--vpp-fft3d](./VCEEncC_Options.en.md#--vpp-fft3d-param1value1param2value2) allocating a taller temporary buffer than the filter uses.
+- Fix [--vpp-fft3d](./VCEEncC_Options.en.md#--vpp-fft3d-param1value1param2value2) output clamp exceeding the maximum pixel value.
+- Fix [--trim](./VCEEncC_Options.en.md#--trim-intintintintintint) start on software decode when B-frames precede the first keyframe.
+- Fix [--audio-copy](./VCEEncC_Options.en.md#--audio-copy-intstringintstring) of PCM with an unspecified channel layout failing when writing MP4/MOV.
+
+## 9.24
+
 - Add `hdr2sdr=bt2446a` and `bt2446a-preview` to [--vpp-colorspace](./VCEEncC_Options.en.md#--vpp-colorspace-param1value1param2value2).
 - Speed up [--vpp-kfm](./VCEEncC_Options.en.md#--vpp-kfm-param1value1param2value2).
 - Speed up [--vpp-afs](./VCEEncC_Options.en.md#--vpp-afs-param1value1param2value2).
