@@ -17414,7 +17414,7 @@ tstring gen_cmd_help_vpp() {
 #if ENCODER_QSV
     str += _T("      prec=<string>               auto (default), fp32 or fp16 (Intel XMX, 8-bit, fast/slow).\n");
 #elif ENCODER_VCEENC
-    str += _T("      prec=<string>               auto (default), fp32 or fp16 (AMD RDNA 3 WMMA, 8-bit, fast/slow).\n");
+    str += _T("      prec=<string>               auto (default), fp32 or fp16 (AMD RDNA 3/4 WMMA, 8-bit, fast/slow).\n");
 #else
     str += _T("      prec=<string>               Accepted for compatibility and ignored.\n");
 #endif

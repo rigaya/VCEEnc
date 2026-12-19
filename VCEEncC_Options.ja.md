@@ -2176,10 +2176,10 @@ nnediによるインタレ解除を行う。基本的には片方フィールド
   - prec (デフォルト: auto)  
     予測ネットワークの演算精度を選択する。
     - auto  
-      RDNA 3のWMMA版が利用できる場合にfp16、それ以外はfp32を使用する。
+      RDNA 3/4のWMMA版が利用できる場合にfp16、それ以外はfp32を使用する。
     
     - fp16\
-      AMD RDNA 3(gfx1100～gfx1103)のWMMAでFP16入力・FP32累積の積和演算を行う。対応するOpenCLドライバと8bitのフィルタ入力が必要。`quality=fast`と`quality=slow`の両方ですべての`nsize`と`nns`に対応する。非対応時はエラーになる。fp32と出力に差が生じることがある。
+      AMD RDNA 3/4(gfx1100～gfx1103、gfx1200、gfx1201)のWMMAでFP16入力・FP32累積の積和演算を行う。対応するOpenCLドライバと8bitのフィルタ入力が必要。`quality=fast`と`quality=slow`の両方ですべての`nsize`と`nns`に対応する。非対応時はエラーになる。fp32と出力に差が生じることがある。
     
     - fp32  
       従来のFP32演算を使用する。

@@ -59,7 +59,7 @@ static constexpr RGYNnediWorkGroup NNEDI_WORKGROUP_DEFAULT = { 32, 16, 16, 32 };
 static constexpr RGYNnediWorkGroup NNEDI_WORKGROUP_256 = { 32, 8, 16, 16 };
 
 #if ENCODER_QSV || ENCODER_VCEENC
-// XMXとWMMAのB行列は各レーンにK方向16要素をまとめ、SoftmaxとElliottを交互に並べる。
+// XMXとWMMAのB行列はK方向16要素をまとめ、SoftmaxとElliottを交互に並べる。
 // 末尾にはFP32のバイアスと、入力の中心化を補正するための量子化前の重み和を置く。
 static std::vector<uint16_t> nnediPackMatrixWeights(const std::vector<float>& src, int samples, int neurons) {
     const int body = samples * neurons * 2;
@@ -621,12 +621,12 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
             useMatrix = (largeGrf && buildMatrix(options + " -cl-intel-256-GRF-per-thread", 16)) || buildMatrix(options, 16);
         }
 #elif ENCODER_VCEENC
-        // RDNA 3のWave32用。RDNA 4では入力行列のレーン配置が異なる。
         const bool rdna3 = device.name == "gfx1100" || device.name == "gfx1101"
             || device.name == "gfx1102" || device.name == "gfx1103";
-        if (device.vendor_id == 0x1002 && rdna3 && device.checkExtension("cl_khr_fp16") && device.checkExtension("cl_khr_subgroups")) {
+        const bool rdna4 = device.name == "gfx1200" || device.name == "gfx1201";
+        if (device.vendor_id == 0x1002 && (rdna3 || rdna4) && device.checkExtension("cl_khr_fp16") && device.checkExtension("cl_khr_subgroups")) {
             useMatrix = buildMatrix(m_nnediBuildOptions + " -cl-std=CL2.0 -D NNEDI_WMMA=1"
-                " -D NNEDI_PRED_SUBGROUP_OPT=1 -D NNEDI_PRED_SUBGROUP_SIZE=32", 32);
+                " -D NNEDI_PRED_SUBGROUP_OPT=1 -D NNEDI_PRED_SUBGROUP_SIZE=32" + (rdna4 ? " -D NNEDI_WMMA_GFX12=1" : ""), 32);
             if (!useMatrix) {
                 AddMessage(RGY_LOG_WARN, _T("NNEDI WMMA kernel unavailable on %s.\n"), char_to_tstring(device.name).c_str());
             }
@@ -641,7 +641,7 @@ RGY_ERR RGYFilterNnedi::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLo
     setFilterInfo(prm->nnedi.print() + (useMatrix ? _T(" [XMX]") : _T(" [FP32]")));
 #else
     if (!useMatrix && prm->nnedi.precision == VPP_FP_PRECISION_FP16) {
-        AddMessage(RGY_LOG_ERROR, _T("NNEDI prec=fp16 requires RDNA 3 Wave32 WMMA and 8-bit input (device: %s).\n"), char_to_tstring(device.name).c_str());
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI prec=fp16 requires RDNA 3/4 Wave32 WMMA and 8-bit input (device: %s).\n"), char_to_tstring(device.name).c_str());
         return RGY_ERR_UNSUPPORTED;
     }
     setFilterInfo(prm->nnedi.print() + (useMatrix ? _T(" [WMMA]") : _T(" [FP32]")));

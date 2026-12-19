@@ -2216,10 +2216,10 @@ nnedi deinterlacer.
   - prec  
     Select the precision of the prediction network.
     - auto (default)  
-      Uses fp16 when the RDNA 3 WMMA implementation is available and falls back to fp32 otherwise.
+      Uses fp16 when the RDNA 3/4 WMMA implementation is available and falls back to fp32 otherwise.
     
     - fp16  
-      Uses AMD RDNA 3 (gfx1100-gfx1103) WMMA with FP16 inputs and FP32 accumulation. It requires a compatible OpenCL driver and 8-bit filter input. Both quality=fast and quality=slow support all nsize and nns values. Explicitly selecting fp16 when unavailable results in an error. Output may differ from fp32.
+      Uses AMD RDNA 3/4 (gfx1100-gfx1103, gfx1200, gfx1201) WMMA with FP16 inputs and FP32 accumulation. It requires a compatible OpenCL driver and 8-bit filter input. Both quality=fast and quality=slow support all nsize and nns values. Explicitly selecting fp16 when unavailable results in an error. Output may differ from fp32.
     
     - fp32  
       Uses the original FP32 implementation.

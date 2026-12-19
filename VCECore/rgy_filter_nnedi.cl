@@ -133,11 +133,18 @@
 #endif
 
 #if NNEDI_WMMA
-// Wave32の前半は偶数行、後半は奇数行を受け取る。全レーンで同じ送信元を指定する。
+// Wave32の前後半でRDNA 3は偶数行と奇数行、RDNA 4は上8行と下8行を受け取る。
+static inline int nnedi_wmma_row_index(const int r, const int group) {
+#if NNEDI_WMMA_GFX12
+    return r + 8 * group;
+#else
+    return 2 * r + group;
+#endif
+}
 static inline float nnedi_wmma_row(const float v, const int r) {
-    const float even = sub_group_broadcast(v, 2 * r);
-    const float odd = sub_group_broadcast(v, 2 * r + 1);
-    return get_sub_group_local_id() < 16 ? even : odd;
+    const float lo = sub_group_broadcast(v, nnedi_wmma_row_index(r, 0));
+    const float hi = sub_group_broadcast(v, nnedi_wmma_row_index(r, 1));
+    return get_sub_group_local_id() < 16 ? lo : hi;
 }
 #endif
 
@@ -895,31 +902,54 @@ __kernel void kernel_nnedi_predictor_network(
     for (int b = get_sub_group_id() * batch; b < nb; b += get_num_sub_groups() * batch) {
         float8 mean, sigma, corr;
 #if NNEDI_WMMA
-        // RDNA 3では上下16レーンに同じ入力行列を複製する。各レーンで候補1画素を正規化する。
+        // RDNA 4では同じ候補を担当する2レーンでK方向を8要素ずつ分担する。
+#if NNEDI_WMMA_GFX12
+        uchar8 pixels[NNEDI_PRED_K / 16];
+        half8 a[NNEDI_PRED_K / 16];
+#else
+        uchar16 pixels[NNEDI_PRED_K / 16];
+        half16 a[NNEDI_PRED_K / 16];
+#endif
         int x, y;
         nnedi_unpack_tile_xy(candidateQueue[min(b + lane % 16, nb - 1)], &x, &y);
         const __global uchar *src = pRef + refOffset + (ybase + y) * refPitch + xbase + x;
         int sum = 0, sq = 0;
-        uchar16 pixels[NNEDI_PRED_K / 16];
-        half16 a[NNEDI_PRED_K / 16];
         #pragma unroll
         for (int t = 0; t < NNEDI_PRED_K / 16; t++) {
+#if NNEDI_WMMA_GFX12
+            const int k = t * 16 + (lane / 16) * 8;
+            pixels[t] = vload8(0, src + (k / NNEDI_PRED_XDIA) * refPitch + k % NNEDI_PRED_XDIA);
+#else
             #pragma unroll
             for (int j = 0; j < 16; j++) {
                 const int k = t * 16 + j;
-                const int v = src[(k / NNEDI_PRED_XDIA) * refPitch + k % NNEDI_PRED_XDIA];
-                pixels[t][j] = v;
+                pixels[t][j] = src[(k / NNEDI_PRED_XDIA) * refPitch + k % NNEDI_PRED_XDIA];
+            }
+#endif
+            #pragma unroll
+            for (int j = 0; j < sizeof(pixels[t]); j++) {
+                const int v = pixels[t][j];
                 sum += v;
                 sq += v * v;
             }
         }
+#if NNEDI_WMMA_GFX12
+        // ds_bpermuteのアドレスはバイト単位。正規化には両レーンの合計を使う。
+        const int peer = (lane ^ 16) * 4;
+        sum += __builtin_amdgcn_ds_bpermute(peer, sum);
+        sq += __builtin_amdgcn_ds_bpermute(peer, sq);
+#endif
         const float avg = sum * (1.0f / NNEDI_PRED_K);
         const float var = sq * (1.0f / NNEDI_PRED_K) - avg * avg;
         const float sd = var > RGY_FLT_EPS ? sqrt(var) : 0.0f;
         const float inv = sd > 0.0f ? 1.0f / sd : 0.0f;
         #pragma unroll
         for (int t = 0; t < NNEDI_PRED_K / 16; t++) {
+#if NNEDI_WMMA_GFX12
+            a[t] = convert_half8_rte((convert_float8(pixels[t]) - avg) * inv);
+#else
             a[t] = convert_half16_rte((convert_float16(pixels[t]) - avg) * inv);
+#endif
         }
         #pragma unroll
         for (int r = 0; r < 8; r++) {
@@ -977,7 +1007,12 @@ __kernel void kernel_nnedi_predictor_network(
                 #pragma unroll
                 for (int t = 0; t < NNEDI_PRED_K / 16; t++) {
                     const int idx = (t * columns + n) * 2;
-#if NNEDI_WMMA
+#if NNEDI_WMMA_GFX12
+                    // 各列はSoftmaxとElliottをhalf16ずつ格納し、それぞれの前半または後半を読む。
+                    const __global half8 *w = (const __global half8 *)(body + idx) + lane / 16;
+                    logits = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[t], w[0], logits);
+                    elliott = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[t], w[2], elliott);
+#elif NNEDI_WMMA
                     logits = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[t], as_half16(body[idx]), logits);
                     elliott = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[t], as_half16(body[idx + 1]), elliott);
 #else
@@ -1005,7 +1040,11 @@ __kernel void kernel_nnedi_predictor_network(
         }
         #pragma unroll
         for (int r = 0; r < 8; r++) {
-            const int row = b + rowStep * r + lane / 16;
+#if NNEDI_WMMA
+            const int row = b + nnedi_wmma_row_index(r, lane / 16);
+#else
+            const int row = b + r;
+#endif
             if (lane % 16 == 0 && row < nb) {
                 int x, y;
                 nnedi_unpack_tile_xy(candidateQueue[row], &x, &y);
