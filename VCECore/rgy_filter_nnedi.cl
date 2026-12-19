@@ -117,7 +117,12 @@
 #define NNEDI_PRE_WEIGHT_FLOAT4_COUNT (NNEDI_PRE_OUTPUT_BIAS4_INDEX + 1)
 #define NNEDI_PRED_PATCH_AT(row, col) ((row) * NNEDI_PRED_K + (col))
 #define NNEDI_PRED_PART_AT(row, col)  ((row) * NNEDI_PRED_LOCAL_X + (col))
-#define NNEDI_PRED_SOFTMAX_DENOM_EPS (1.0e-10f)
+// 加重和のオーバーフローを避けるため、重みと判定閾値を同じ比率で縮小する。
+#define NNEDI_VOTE_SCALE (1.0f / 1024.0f)
+#define NNEDI_PRED_SOFTMAX_DENOM_EPS (1.0e-10f * NNEDI_VOTE_SCALE)
+#if NNEDI_XMX
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#endif
 #define NNEDI_PRED_ELLIOTT_OUTPUT_SCALE (5.0f)
 
 #if NNEDI_PRED_SUBGROUP_OPT
@@ -227,7 +232,7 @@ static inline int4 nnedi_to_int4(const Type4 v) {
 // expf overflow guard: clamp the upper end below the float32 overflow point
 // (~88.72). Underflow toward 0 is acceptable in the softmax-style ratio below.
 static inline float nnedi_expf(const float f) {
-    return native_exp(min(f, 88.0f));
+    return native_exp(min(f, 88.0f)) * NNEDI_VOTE_SCALE;
 }
 
 static inline float nnedi_reduce16_sum(const __local float *v) {
@@ -404,14 +409,27 @@ static inline float2 nnedi_predictor_lane_vote(
         // Weights are repacked into a contiguous fp32 layout for coalesced vector loads.
         // The predictor body is stored as [q][neuronBlock16][sample][lane], so
         // tx=0..15 read adjacent float2 values for each sample.
-        const __global float2 *sampleWeights = neuronBlockWeights + tx;
-        const __local Type *patchPtr = patch;
+        // 8サンプルずつまとめてロードすることでIGCの1ロード毎ストールと64 GRF分のアドレス先行展開を回避する
         float2 weightedPatchSums = (float2)(0.0f, 0.0f);
-        for (int sampleIndex = 0; sampleIndex < NNEDI_PRED_K; sampleIndex++) {
-            const int patchPixelValue = (int)(*patchPtr);
-            weightedPatchSums = fma((float)patchPixelValue, *sampleWeights, weightedPatchSums);
-            patchPtr++;
-            sampleWeights += NNEDI_PRED_LOCAL_X;
+        __attribute__((opencl_unroll_hint(1)))
+        for (int s = 0; s < NNEDI_PRED_K; s += 8) {
+            const int base = s * NNEDI_PRED_LOCAL_X + tx;
+            const float2 w0 = neuronBlockWeights[base + 0 * NNEDI_PRED_LOCAL_X];
+            const float2 w1 = neuronBlockWeights[base + 1 * NNEDI_PRED_LOCAL_X];
+            const float2 w2 = neuronBlockWeights[base + 2 * NNEDI_PRED_LOCAL_X];
+            const float2 w3 = neuronBlockWeights[base + 3 * NNEDI_PRED_LOCAL_X];
+            const float2 w4 = neuronBlockWeights[base + 4 * NNEDI_PRED_LOCAL_X];
+            const float2 w5 = neuronBlockWeights[base + 5 * NNEDI_PRED_LOCAL_X];
+            const float2 w6 = neuronBlockWeights[base + 6 * NNEDI_PRED_LOCAL_X];
+            const float2 w7 = neuronBlockWeights[base + 7 * NNEDI_PRED_LOCAL_X];
+            weightedPatchSums = fma((float)(int)patch[s + 0], w0, weightedPatchSums);
+            weightedPatchSums = fma((float)(int)patch[s + 1], w1, weightedPatchSums);
+            weightedPatchSums = fma((float)(int)patch[s + 2], w2, weightedPatchSums);
+            weightedPatchSums = fma((float)(int)patch[s + 3], w3, weightedPatchSums);
+            weightedPatchSums = fma((float)(int)patch[s + 4], w4, weightedPatchSums);
+            weightedPatchSums = fma((float)(int)patch[s + 5], w5, weightedPatchSums);
+            weightedPatchSums = fma((float)(int)patch[s + 6], w6, weightedPatchSums);
+            weightedPatchSums = fma((float)(int)patch[s + 7], w7, weightedPatchSums);
         }
 
         const float2 neuronBias = *neuronBiasPtr;
@@ -588,6 +606,10 @@ static inline int nnedi_prescreen_lane_count(const int mask) {
     return popcount((uint)(mask & 15));
 }
 
+// Intel向けの候補数集計とサブグループ内同期は、他のGPUでは従来のワークグループ版を使う。
+// Radeonではサブグループ版で一部の候補画素が書き込まれないことがある。
+#define NNEDI_INTEL_SUBGROUP (NNEDI_INTEL && NNEDI_PRED_SUBGROUP_OPT)
+#if !NNEDI_INTEL_SUBGROUP
 static inline void nnedi_local_prefix512(__local int *restrict prefix, const int tid, const int count) {
     prefix[tid] = count;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -598,6 +620,7 @@ static inline void nnedi_local_prefix512(__local int *restrict prefix, const int
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
+#endif
 
 static inline ushort nnedi_pack_tile_xy(const int x, const int y) {
     return (ushort)((y << 7) | x);
@@ -617,9 +640,39 @@ static inline void nnedi_predictor_expand_tile_masks(
 ) {
     const int mask = (int)(candidateMask[maskOffset + tid] & 15);
     const int count = nnedi_prescreen_lane_count(mask);
+#if NNEDI_INTEL_SUBGROUP
+    // subgroup scanによりHillis-Steeleの19回バリアを2回に削減する
+    const uint sgSize = (uint)NNEDI_PRED_SUBGROUP_SIZE;
+    const uint sgId = get_sub_group_id();
+    const uint sgLane = get_sub_group_local_id();
+    const int sgInc = sub_group_scan_inclusive_add(count);
+    if (sgLane == sgSize - 1u) {
+        candidatePrefix[sgId] = sgInc;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint numSg = (uint)(NNEDI_TILE_MASK_COUNT / NNEDI_PRED_SUBGROUP_SIZE);
+    if (sgId == 0u) {
+        const int v0 = (sgLane < numSg) ? candidatePrefix[sgLane] : 0;
+        const int s0 = sub_group_scan_inclusive_add(v0);
+        if (sgLane < numSg) {
+            candidatePrefix[sgLane] = s0 - v0;
+        }
+#if (NNEDI_TILE_MASK_COUNT / NNEDI_PRED_SUBGROUP_SIZE) > NNEDI_PRED_SUBGROUP_SIZE
+        const int carry = sub_group_broadcast(s0, sgSize - 1u);
+        const uint idx1 = sgLane + sgSize;
+        const int v1 = (idx1 < numSg) ? candidatePrefix[idx1] : 0;
+        const int s1 = sub_group_scan_inclusive_add(v1);
+        if (idx1 < numSg) {
+            candidatePrefix[idx1] = carry + s1 - v1;
+        }
+#endif
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int index = candidatePrefix[sgId] + sgInc - count;
+#else
     nnedi_local_prefix512(candidatePrefix, tid, count);
-
     int index = candidatePrefix[tid] - count;
+#endif
     const int groupX = tid - (tid / NNEDI_TILE_GROUPS_X) * NNEDI_TILE_GROUPS_X;
     const int y = tid / NNEDI_TILE_GROUPS_X;
     const int x = groupX << 2;
@@ -666,10 +719,18 @@ static inline void nnedi_prescreen_write_cubic4(
     const int4 cubicInterpolatedPixels = nnedi_keys_cubic_fallback4(
         upperOuterPixels, upperInnerPixels, lowerInnerPixels, lowerOuterPixels, valMin, valMax);
     __global Type *dstPixels = (__global Type *)(pDst + dstOffset + ybase * dstPitch + xpixel * (int)sizeof(Type));
-    if (laneMask & 1) dstPixels[0] = (Type)cubicInterpolatedPixels.x;
-    if (laneMask & 2) dstPixels[1] = (Type)cubicInterpolatedPixels.y;
-    if (laneMask & 4) dstPixels[2] = (Type)cubicInterpolatedPixels.z;
-    if (laneMask & 8) dstPixels[3] = (Type)cubicInterpolatedPixels.w;
+    if (laneMask == 15) {
+        vstore4((Type4)(
+            (Type)cubicInterpolatedPixels.x,
+            (Type)cubicInterpolatedPixels.y,
+            (Type)cubicInterpolatedPixels.z,
+            (Type)cubicInterpolatedPixels.w), 0, dstPixels);
+    } else {
+        if (laneMask & 1) dstPixels[0] = (Type)cubicInterpolatedPixels.x;
+        if (laneMask & 2) dstPixels[1] = (Type)cubicInterpolatedPixels.y;
+        if (laneMask & 4) dstPixels[2] = (Type)cubicInterpolatedPixels.z;
+        if (laneMask & 8) dstPixels[3] = (Type)cubicInterpolatedPixels.w;
+    }
 }
 
 __attribute__((reqd_work_group_size(NNEDI_TILE_GROUPS_X, NNEDI_TILE_ROWS, 1)))
@@ -687,7 +748,11 @@ __kernel void kernel_nnedi_prescreen_cubic(
     const int ybase = ty + get_group_id(1) * NNEDI_TILE_ROWS;
 
     __local float4 prescreenWeights[NNEDI_PRE_WEIGHT_FLOAT4_COUNT];
+#if NNEDI_INTEL_SUBGROUP
+    __local int candidateCount[64];
+#else
     __local int candidateCount[NNEDI_TILE_MASK_COUNT];
+#endif
 
     nnedi_prescreen_cache_weights(prescreenWeights, weights, tid);
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -707,6 +772,26 @@ __kernel void kernel_nnedi_prescreen_cubic(
     const int bid = get_group_id(0) + get_group_id(1) * get_num_groups(0);
     candidateMask[bid * NNEDI_TILE_MASK_COUNT + tid] = (uchar)mask;
 
+#if NNEDI_INTEL_SUBGROUP
+    const int sgSum = sub_group_reduce_add(num);
+    if (get_sub_group_local_id() == 0u) {
+        candidateCount[get_sub_group_id()] = sgSum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_sub_group_id() == 0u) {
+        const uint numSg = get_num_sub_groups();
+        const uint sgSize = get_sub_group_size();
+        const uint lane = get_sub_group_local_id();
+        int v = 0;
+        for (uint i = lane; i < numSg; i += sgSize) {
+            v += candidateCount[i];
+        }
+        const int total = sub_group_reduce_add(v);
+        if (lane == 0u) {
+            numblocks[bid] = total;
+        }
+    }
+#else
     candidateCount[tid] = num;
     barrier(CLK_LOCAL_MEM_FENCE);
     for (int stride = NNEDI_TILE_MASK_COUNT >> 1; stride > 0; stride >>= 1) {
@@ -718,6 +803,7 @@ __kernel void kernel_nnedi_prescreen_cubic(
     if (tid == 0) {
         numblocks[bid] = candidateCount[0];
     }
+#endif
 
     if (num < 4 && valid) {
         nnedi_prescreen_write_cubic4(
@@ -755,7 +841,11 @@ __kernel void kernel_nnedi_predictor_network(
 
     __local Type patchPixels[NNEDI_PRED_LOCAL_Y * NNEDI_PRED_K];
     __local ushort candidateQueue[NNEDI_TILE_MAX_CANDIDATES];
+#if NNEDI_INTEL_SUBGROUP
+    __local int candidatePrefix[NNEDI_TILE_MASK_COUNT / NNEDI_PRED_SUBGROUP_SIZE];
+#else
     __local int candidatePrefix[NNEDI_TILE_MASK_COUNT];
+#endif
 #if !NNEDI_PRED_SUBGROUP_OPT
     __local int sumPart[NNEDI_PRED_LOCAL_Y * NNEDI_PRED_LOCAL_X];
 #if NNEDI_BIT_DEPTH <= 8
@@ -783,6 +873,110 @@ __kernel void kernel_nnedi_predictor_network(
     // branches after the inexpensive fallback pass.
     nnedi_predictor_expand_tile_masks(candidateQueue, candidatePrefix, candidateMask, maskOffset, tid);
 
+#if NNEDI_XMX
+    // 1サブグループで候補8画素を処理し、各レーンが16ニューロン中の1列を担当する。
+    // 最後の端数は末尾の候補を複製し、行列演算とリダクションに全レーンを参加させる。
+    const int lane = get_sub_group_local_id();
+    const int columns = NNEDI_PRED_NNS * NNEDI_PRED_QUAL;
+    const __global int8 *body = (const __global int8 *)weights;
+    const __global float2 *bias = (const __global float2 *)(body + NNEDI_PRED_K / 16 * columns * 2);
+    const __global float2 *weightSum = bias + columns;
+    for (int b = get_sub_group_id() * 8; b < nb; b += NNEDI_PRED_LOCAL_Y * 8) {
+        short8 a[NNEDI_PRED_K / 16];
+        float8 mean, sigma, corr;
+        // 小規模なネットワークでは後続の積和も全展開されるため、入力の展開を半分に制限する。
+#if NNEDI_PRED_XDIA == 48 && NNEDI_PRED_NNS <= 32 && NNEDI_PRED_QUAL == 1
+        #pragma unroll 4
+#else
+        #pragma unroll
+#endif
+        for (int r = 0; r < 8; r++) {
+            int x, y;
+            nnedi_unpack_tile_xy(candidateQueue[min(b + r, nb - 1)], &x, &y);
+            const __global uchar *src = pRef + refOffset + (ybase + y) * refPitch + xbase + x;
+            int sum = 0, sq = 0;
+            uchar pixels[NNEDI_PRED_K / 16];
+            #pragma unroll
+            for (int t = 0; t < NNEDI_PRED_K / 16; t++) {
+                // 幅8では16レーンが2行にまたがるため、パッチ内の通し番号から座標を求める。
+                const int k = t * 16 + lane;
+                const int v = src[(k / NNEDI_PRED_XDIA) * refPitch + k % NNEDI_PRED_XDIA];
+                pixels[t] = v;
+                sum += v;
+                sq += v * v;
+            }
+            const float avg = sub_group_reduce_add(sum) * (1.0f / NNEDI_PRED_K);
+            const float var = sub_group_reduce_add(sq) * (1.0f / NNEDI_PRED_K) - avg * avg;
+            const float sd = var > RGY_FLT_EPS ? sqrt(var) : 0.0f;
+            const float inv = sd > 0.0f ? 1.0f / sd : 0.0f;
+            mean[r] = avg;
+            sigma[r] = sd;
+            corr[r] = avg * inv;
+            #pragma unroll
+            for (int t = 0; t < NNEDI_PRED_K / 16; t++) {
+                a[t][r] = as_short(convert_half_rte((pixels[t] - avg) * inv));
+            }
+        }
+        // 正規化済みの入力を共有し、各ネットワークで独立に加重平均を求める。
+        // 予測値の合計は書き出し時に組数で割ってから丸める。
+        float8 result = 0.0f;
+        #pragma unroll 1
+        for (int q = 0; q < NNEDI_PRED_QUAL; q++) {
+            float8 votes = 0.0f, totals = 0.0f;
+            // ニューロン数の増加に伴うコードサイズの膨張を抑える。
+            #pragma unroll 2
+            for (int g = 0; g < NNEDI_PRED_GROUPS; g++) {
+                const int n = q * NNEDI_PRED_NNS + g * 16 + lane;
+                float8 logits = 0.0f, elliott = 0.0f;
+                #pragma unroll
+                for (int t = 0; t < NNEDI_PRED_K / 16; t++) {
+                    const int idx = (t * columns + n) * 2;
+                    logits = intel_sub_group_f16_f16_matrix_mad_k16(a[t], body[idx], logits);
+                    elliott = intel_sub_group_f16_f16_matrix_mad_k16(a[t], body[idx + 1], elliott);
+                }
+                // 中心化で除いた平均値の寄与を量子化前の重み和で補正する。
+                const float2 s = weightSum[n], c = bias[n];
+                logits += fma(corr, (float8)s.x, (float8)c.x);
+                elliott += fma(corr, (float8)s.y, (float8)c.y);
+                #pragma unroll
+                for (int r = 0; r < 8; r++) {
+                    const float w = nnedi_expf(logits[r]);
+                    votes[r] += w * (elliott[r] / (1.0f + fabs(elliott[r])));
+                    totals[r] += w;
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                const float vote = sub_group_reduce_add(votes[r]);
+                const float total = sub_group_reduce_add(totals[r]);
+                result[r] = nnedi_predictor_merge_vote_sums(vote, total, mean[r], sigma[r], result[r]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            if (lane == 0 && b + r < nb) {
+                int x, y;
+                nnedi_unpack_tile_xy(candidateQueue[b + r], &x, &y);
+                nnedi_predictor_write_result(pDst, dstPitch, dstOffset, xbase + x, ybase + y, result[r], valMin, valMax);
+            }
+        }
+    }
+#else
+#if NNEDI_INTEL_SUBGROUP && NNEDI_PRED_SUBGROUP_SIZE == 16
+    // 各subgroup(16 lane)は専有のpatch領域のみを扱うため、workgroup全体のbarrierは不要で、
+    // 末尾バッチで候補がないsubgroupも即座にループを終了できる
+    for (int b = 0; b + ty < nb; b += NNEDI_PRED_LOCAL_Y) {
+        int localX = 0;
+        int localY = 0;
+        const bool active = true;
+        nnedi_unpack_tile_xy(candidateQueue[b + ty], &localX, &localY);
+        const int x = xbase + localX;
+        const int y = ybase + localY;
+
+        __local Type *patch = &patchPixels[NNEDI_PRED_PATCH_AT(ty, 0)];
+        nnedi_load_patch_distributed(patch, pRef, refPitch, refOffset, x, y, active, tx);
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+#else
     for (int b = 0; b < nb; b += NNEDI_PRED_LOCAL_Y) {
         int localX = 0;
         int localY = 0;
@@ -795,7 +989,12 @@ __kernel void kernel_nnedi_predictor_network(
 
         __local Type *patch = &patchPixels[NNEDI_PRED_PATCH_AT(ty, 0)];
         nnedi_load_patch_distributed(patch, pRef, refPitch, refOffset, x, y, active, tx);
+#if NNEDI_INTEL_SUBGROUP
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+#else
         barrier(CLK_LOCAL_MEM_FENCE);
+#endif
+#endif
 
         float avgValue = 0.0f;
         float stddevValue = 0.0f;
@@ -920,6 +1119,11 @@ __kernel void kernel_nnedi_predictor_network(
         if (tx == 0 && active) {
             nnedi_predictor_write_result(pDst, dstPitch, dstOffset, x, y, result, valMin, valMax);
         }
+#if NNEDI_INTEL_SUBGROUP
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+#else
         barrier(CLK_LOCAL_MEM_FENCE);
+#endif
     }
+#endif
 }
