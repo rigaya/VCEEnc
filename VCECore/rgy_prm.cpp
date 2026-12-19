@@ -1290,7 +1290,7 @@ bool VppNnedi::operator==(const VppNnedi& x) const {
         && nsize == x.nsize
         && nns == x.nns
         && quality == x.quality
-#if ENCODER_QSV
+#if ENCODER_QSV || ENCODER_VCEENC
         && precision == x.precision
 #endif
         && prescreen == x.prescreen
@@ -1305,7 +1305,7 @@ bool VppNnedi::operator!=(const VppNnedi& x) const {
 
 tstring VppNnedi::print() const {
     return strsprintf(
-#if ENCODER_QSV
+#if ENCODER_QSV || ENCODER_VCEENC
         _T("nnedi: field %s, nsize %s, nns %d, quality %s, prec %s, prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
 #else
         _T("nnedi: field %s, nsize %s, nns %d, quality %s, prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
@@ -1314,7 +1314,7 @@ tstring VppNnedi::print() const {
         get_cx_desc(list_vpp_nnedi_nsize, nsize),
         nns,
         get_cx_desc(list_vpp_nnedi_quality, quality),
-#if ENCODER_QSV
+#if ENCODER_QSV || ENCODER_VCEENC
         get_cx_desc(list_vpp_fp_prec, precision),
 #endif
         prescreen,

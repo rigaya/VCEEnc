@@ -741,7 +741,7 @@ static int parse_one_nnedi_param(VppNnedi& nnedi, const tstring& param_arg, cons
         return 0;
     }
     if (param_arg == _T("prec")) {
-#if ENCODER_QSV
+#if ENCODER_QSV || ENCODER_VCEENC
         if (allowFieldPlanes) {
             int value = 0;
             if (!get_list_value(list_vpp_fp_prec, param_val.c_str(), &value)) {
@@ -14419,7 +14419,7 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             ADD_LST(_T("nsize"), nnedi.nsize, list_vpp_nnedi_nsize);
             ADD_LST(_T("nns"), nnedi.nns, list_vpp_nnedi_nns);
             ADD_LST(_T("quality"), nnedi.quality, list_vpp_nnedi_quality);
-#if ENCODER_QSV
+#if ENCODER_QSV || ENCODER_VCEENC
             ADD_LST(_T("prec"), nnedi.precision, list_vpp_fp_prec);
 #endif
             ADD_NUM(_T("prescreen"), nnedi.prescreen);
@@ -17413,6 +17413,8 @@ tstring gen_cmd_help_vpp() {
     str += rgy_cmd_help_values(list_vpp_nnedi_error_type);
 #if ENCODER_QSV
     str += _T("      prec=<string>               auto (default), fp32 or fp16 (Intel XMX, 8-bit, fast/slow).\n");
+#elif ENCODER_VCEENC
+    str += _T("      prec=<string>               auto (default), fp32 or fp16 (AMD RDNA 3 WMMA, 8-bit, fast/slow).\n");
 #else
     str += _T("      prec=<string>               Accepted for compatibility and ignored.\n");
 #endif

@@ -120,7 +120,7 @@
 // 加重和のオーバーフローを避けるため、重みと判定閾値を同じ比率で縮小する。
 #define NNEDI_VOTE_SCALE (1.0f / 1024.0f)
 #define NNEDI_PRED_SOFTMAX_DENOM_EPS (1.0e-10f * NNEDI_VOTE_SCALE)
-#if NNEDI_XMX
+#if NNEDI_XMX || NNEDI_WMMA
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #endif
 #define NNEDI_PRED_ELLIOTT_OUTPUT_SCALE (5.0f)
@@ -130,6 +130,15 @@
 #error "NNEDI_PRED_SUBGROUP_SIZE must be 16 or 32 when NNEDI_PRED_SUBGROUP_OPT is enabled"
 #endif
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#endif
+
+#if NNEDI_WMMA
+// Wave32の前半は偶数行、後半は奇数行を受け取る。全レーンで同じ送信元を指定する。
+static inline float nnedi_wmma_row(const float v, const int r) {
+    const float even = sub_group_broadcast(v, 2 * r);
+    const float odd = sub_group_broadcast(v, 2 * r + 1);
+    return get_sub_group_local_id() < 16 ? even : odd;
+}
 #endif
 
 static inline int nnedi_mirror_index(const int pos, const int length) {
@@ -873,17 +882,53 @@ __kernel void kernel_nnedi_predictor_network(
     // branches after the inexpensive fallback pass.
     nnedi_predictor_expand_tile_masks(candidateQueue, candidatePrefix, candidateMask, maskOffset, tid);
 
-#if NNEDI_XMX
-    // 1サブグループで候補8画素を処理し、各レーンが16ニューロン中の1列を担当する。
+#if NNEDI_XMX || NNEDI_WMMA
+    // 16レーンごとに16ニューロンを担当し、各レーンは8行の結果を保持する。
     // 最後の端数は末尾の候補を複製し、行列演算とリダクションに全レーンを参加させる。
     const int lane = get_sub_group_local_id();
     const int columns = NNEDI_PRED_NNS * NNEDI_PRED_QUAL;
     const __global int8 *body = (const __global int8 *)weights;
     const __global float2 *bias = (const __global float2 *)(body + NNEDI_PRED_K / 16 * columns * 2);
     const __global float2 *weightSum = bias + columns;
-    for (int b = get_sub_group_id() * 8; b < nb; b += NNEDI_PRED_LOCAL_Y * 8) {
-        short8 a[NNEDI_PRED_K / 16];
+    const int rowStep = NNEDI_PRED_SUBGROUP_SIZE / 16;
+    const int batch = 8 * rowStep;
+    for (int b = get_sub_group_id() * batch; b < nb; b += get_num_sub_groups() * batch) {
         float8 mean, sigma, corr;
+#if NNEDI_WMMA
+        // RDNA 3では上下16レーンに同じ入力行列を複製する。各レーンで候補1画素を正規化する。
+        int x, y;
+        nnedi_unpack_tile_xy(candidateQueue[min(b + lane % 16, nb - 1)], &x, &y);
+        const __global uchar *src = pRef + refOffset + (ybase + y) * refPitch + xbase + x;
+        int sum = 0, sq = 0;
+        uchar16 pixels[NNEDI_PRED_K / 16];
+        half16 a[NNEDI_PRED_K / 16];
+        #pragma unroll
+        for (int t = 0; t < NNEDI_PRED_K / 16; t++) {
+            #pragma unroll
+            for (int j = 0; j < 16; j++) {
+                const int k = t * 16 + j;
+                const int v = src[(k / NNEDI_PRED_XDIA) * refPitch + k % NNEDI_PRED_XDIA];
+                pixels[t][j] = v;
+                sum += v;
+                sq += v * v;
+            }
+        }
+        const float avg = sum * (1.0f / NNEDI_PRED_K);
+        const float var = sq * (1.0f / NNEDI_PRED_K) - avg * avg;
+        const float sd = var > RGY_FLT_EPS ? sqrt(var) : 0.0f;
+        const float inv = sd > 0.0f ? 1.0f / sd : 0.0f;
+        #pragma unroll
+        for (int t = 0; t < NNEDI_PRED_K / 16; t++) {
+            a[t] = convert_half16_rte((convert_float16(pixels[t]) - avg) * inv);
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            mean[r] = nnedi_wmma_row(avg, r);
+            sigma[r] = nnedi_wmma_row(sd, r);
+            corr[r] = nnedi_wmma_row(avg * inv, r);
+        }
+#else
+        short8 a[NNEDI_PRED_K / 16];
         // 小規模なネットワークでは後続の積和も全展開されるため、入力の展開を半分に制限する。
 #if NNEDI_PRED_XDIA == 48 && NNEDI_PRED_NNS <= 32 && NNEDI_PRED_QUAL == 1
         #pragma unroll 4
@@ -917,6 +962,7 @@ __kernel void kernel_nnedi_predictor_network(
                 a[t][r] = as_short(convert_half_rte((pixels[t] - avg) * inv));
             }
         }
+#endif
         // 正規化済みの入力を共有し、各ネットワークで独立に加重平均を求める。
         // 予測値の合計は書き出し時に組数で割ってから丸める。
         float8 result = 0.0f;
@@ -926,13 +972,18 @@ __kernel void kernel_nnedi_predictor_network(
             // ニューロン数の増加に伴うコードサイズの膨張を抑える。
             #pragma unroll 2
             for (int g = 0; g < NNEDI_PRED_GROUPS; g++) {
-                const int n = q * NNEDI_PRED_NNS + g * 16 + lane;
+                const int n = q * NNEDI_PRED_NNS + g * 16 + lane % 16;
                 float8 logits = 0.0f, elliott = 0.0f;
                 #pragma unroll
                 for (int t = 0; t < NNEDI_PRED_K / 16; t++) {
                     const int idx = (t * columns + n) * 2;
+#if NNEDI_WMMA
+                    logits = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[t], as_half16(body[idx]), logits);
+                    elliott = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[t], as_half16(body[idx + 1]), elliott);
+#else
                     logits = intel_sub_group_f16_f16_matrix_mad_k16(a[t], body[idx], logits);
                     elliott = intel_sub_group_f16_f16_matrix_mad_k16(a[t], body[idx + 1], elliott);
+#endif
                 }
                 // 中心化で除いた平均値の寄与を量子化前の重み和で補正する。
                 const float2 s = weightSum[n], c = bias[n];
@@ -947,16 +998,17 @@ __kernel void kernel_nnedi_predictor_network(
             }
             #pragma unroll
             for (int r = 0; r < 8; r++) {
-                const float vote = sub_group_reduce_add(votes[r]);
-                const float total = sub_group_reduce_add(totals[r]);
+                const float vote = nnedi_subgroup_reduce16_float(votes[r]);
+                const float total = nnedi_subgroup_reduce16_float(totals[r]);
                 result[r] = nnedi_predictor_merge_vote_sums(vote, total, mean[r], sigma[r], result[r]);
             }
         }
         #pragma unroll
         for (int r = 0; r < 8; r++) {
-            if (lane == 0 && b + r < nb) {
+            const int row = b + rowStep * r + lane / 16;
+            if (lane % 16 == 0 && row < nb) {
                 int x, y;
-                nnedi_unpack_tile_xy(candidateQueue[b + r], &x, &y);
+                nnedi_unpack_tile_xy(candidateQueue[row], &x, &y);
                 nnedi_predictor_write_result(pDst, dstPitch, dstOffset, xbase + x, ybase + y, result[r], valMin, valMax);
             }
         }
