@@ -110,6 +110,7 @@
 #include "rgy_filter_hqdering.h"
 #include "rgy_filter_guidedfilter.h"
 #include "rgy_filter_clahe.h"
+#include "rgy_filter_mosquitonr.h"
 #include "rgy_filter_dehaze.h"
 #include "rgy_filter_edgelevel.h"
 #include "rgy_filter_msharpen.h"
@@ -1732,6 +1733,7 @@ std::vector<VppType> VCECore::CreateVppFilterOrder(const VCEParam *inputParam, c
     if (inputParam->vpp.dehalo.enable)     filterPipeline.push_back(VppType::CL_DEHALO);
     if (inputParam->vpp.finedehalo.enable) filterPipeline.push_back(VppType::CL_FINEDEHALO);
     if (inputParam->vpp.dering.enable)     filterPipeline.push_back(VppType::CL_HQDERING);
+    if (inputParam->vpp.mosquitonr.enable) filterPipeline.push_back(VppType::CL_MOSQUITONR);
     if (inputParam->vpp.dehaze.enable)       filterPipeline.push_back(VppType::CL_DEHAZE);
     if (inputParam->vpp.clahe.enable)        filterPipeline.push_back(VppType::CL_CLAHE);
     if (inputParam->vpp.guidedfilter.enable) filterPipeline.push_back(VppType::CL_GUIDEDFILTER);
@@ -3404,6 +3406,29 @@ RGY_ERR VCECore::AddFilterOpenCL(std::vector<std::unique_ptr<RGYFilter>>&clfilte
         unique_ptr<RGYFilter> filter(new RGYFilterDering(m_dev->cl()));
         shared_ptr<RGYFilterParamDering> param(new RGYFilterParamDering());
         param->dering = inputParam->vpp.dering;
+        param->frameIn = inputFrame;
+        param->frameOut = inputFrame;
+        param->baseFps = m_encFps;
+        param->bOutOverwrite = false;
+        auto sts = filter->init(param, m_pLog);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        //フィルタチェーンに追加
+        clfilters.push_back(std::move(filter));
+        //パラメータ情報を更新
+        m_pLastFilterParam = std::dynamic_pointer_cast<RGYFilterParam>(param);
+        //入力フレーム情報を更新
+        inputFrame = param->frameOut;
+        m_encFps = param->baseFps;
+        return RGY_ERR_NONE;
+    }
+    // mosquitonrを追加
+    if (vppType == VppType::CL_MOSQUITONR) {
+        amf::AMFContext::AMFOpenCLLocker locker(m_dev->context());
+        unique_ptr<RGYFilter> filter(new RGYFilterMosquitoNR(m_dev->cl()));
+        shared_ptr<RGYFilterParamMosquitoNR> param(new RGYFilterParamMosquitoNR());
+        param->mosquitonr = inputParam->vpp.mosquitonr;
         param->frameIn = inputFrame;
         param->frameOut = inputFrame;
         param->baseFps = m_encFps;
