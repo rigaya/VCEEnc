@@ -6195,7 +6195,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
 
         const auto paramList = std::vector<std::string>{
             "enable", "model", "modelfile", "provider", "device",
-#if ENCODER_NVENC
+#if ENCODER_NVENC || ENCODER_MPP
             "interop",
 #endif
             "precision",
@@ -6237,7 +6237,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     vpp->onnx.device = touppercase(param_val);
                     continue;
                 }
-#if ENCODER_NVENC
+#if ENCODER_NVENC || ENCODER_MPP
                 if (param_arg == _T("interop")) {
                     const tstring v = tolowercase(param_val);
                     if (v == _T("auto") || v == _T("ocl") || v == _T("host")) {
@@ -15083,7 +15083,7 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
                 tmp << _T(",model=") << param->onnx.modelFile;
             }
             tmp << _T(",device=") << param->onnx.device;
-#if ENCODER_NVENC
+#if ENCODER_NVENC || ENCODER_MPP
             tmp << _T(",interop=") << param->onnx.interop;
 #endif
             tmp << _T(",prec=") << param->onnx.precision;
@@ -18000,7 +18000,12 @@ tstring gen_cmd_help_vpp() {
     str += _T("      model=<path> Registered vhs_restore_pal or vhs_restore_secam model; names use onnx_deint_models.json\n");
     str += _T("      mode=<string> bob doubles the frame rate (default: bob)\n");
     str += rgy_cmd_help_values(list_vpp_onnx_deint_mode);
+#if ENABLE_OPENVINO
+    str += _T("      device=<string> OpenVINO device; shared-GPU operation is required (default: GPU.0)\n");
+    str += _T("        values: GPU.0, GPU, AUTO\n");
+#elif ENCODER_VCEENC
     str += _T("      device=<string> Compatibility argument; use the encoder DirectML GPU (default: GPU.0)\n");
+#endif
     str += _T("      precision=<string> Inference precision (default: fp32)\n");
     str += _T("        values: fp32, auto\n");
     str += _T("      colormatrix=<string> Conversion matrix (default: auto)\n");
