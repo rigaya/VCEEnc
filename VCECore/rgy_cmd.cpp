@@ -17468,9 +17468,11 @@ tstring gen_cmd_help_vpp() {
     str += _T("      errortype=<string>          Network error metric. (default: abs)\n");
     str += rgy_cmd_help_values(list_vpp_nnedi_error_type);
 #if ENCODER_QSV
-    str += _T("      prec=<string>               auto (default), fp32 or fp16 (Intel XMX, 8-bit, fast/slow).\n");
+    str += _T("      prec=<string>               Calculation precision; fp16 requires Intel XMX, 8-bit, fast/slow. (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_fp_prec);
 #elif ENCODER_VCEENC
-    str += _T("      prec=<string>               auto (default), fp32 or fp16 (AMD RDNA 3/4 WMMA, 8-bit, fast/slow).\n");
+    str += _T("      prec=<string>               Calculation precision; fp16 requires AMD RDNA 3/4 WMMA, 8-bit, fast/slow. (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_fp_prec);
 #else
     str += _T("      prec=<string>               Accepted for compatibility and ignored.\n");
 #endif
