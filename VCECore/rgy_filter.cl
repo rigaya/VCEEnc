@@ -2037,6 +2037,80 @@ __kernel void kernel_crop_ayuv_yuv444(
     }
 }
 
+__kernel void kernel_crop_y410_yuv444(
+#if IMAGE_DST
+    __write_only image2d_t dstY,
+    __write_only image2d_t dstU,
+    __write_only image2d_t dstV,
+#else
+    __global uchar *dstY,
+    __global uchar *dstU,
+    __global uchar *dstV,
+#endif
+    int dstPitch,
+    int dstWidth,
+    int dstHeight,
+    __global uchar *src,
+    int srcPitch,
+    int srcWidth,
+    int srcHeight,
+    int cropX,
+    int cropY
+) {
+    const int dst_x = get_global_id(0);
+    const int dst_y = get_global_id(1);
+
+    if (dst_x < dstWidth && dst_y < dstHeight) {
+        const int loadx = dst_x + cropX;
+        const int loady = dst_y + cropY;
+        // Y410は下位からU、Y、Vの10bit成分と2bitのアルファ。
+        const uint pix = ((__global uint *)(src + loady * srcPitch))[loadx];
+        TypeOut pixY = (TypeOut)BIT_DEPTH_CONV((pix >> 10) & 1023u);
+        TypeOut pixU = (TypeOut)BIT_DEPTH_CONV(pix & 1023u);
+        TypeOut pixV = (TypeOut)BIT_DEPTH_CONV((pix >> 20) & 1023u);
+        STORE(dstY, dst_x, dst_y, pixY);
+        STORE(dstU, dst_x, dst_y, pixU);
+        STORE(dstV, dst_x, dst_y, pixV);
+    }
+}
+
+__kernel void kernel_crop_y416_yuv444(
+#if IMAGE_DST
+    __write_only image2d_t dstY,
+    __write_only image2d_t dstU,
+    __write_only image2d_t dstV,
+#else
+    __global uchar *dstY,
+    __global uchar *dstU,
+    __global uchar *dstV,
+#endif
+    int dstPitch,
+    int dstWidth,
+    int dstHeight,
+    __global uchar *src,
+    int srcPitch,
+    int srcWidth,
+    int srcHeight,
+    int cropX,
+    int cropY
+) {
+    const int dst_x = get_global_id(0);
+    const int dst_y = get_global_id(1);
+
+    if (dst_x < dstWidth && dst_y < dstHeight) {
+        const int loadx = dst_x + cropX;
+        const int loady = dst_y + cropY;
+        // Y416はU、Y、V、アルファの順に16bit成分を格納する。
+        const ushort4 pix = ((__global ushort4 *)(src + loady * srcPitch))[loadx];
+        TypeOut pixY = (TypeOut)BIT_DEPTH_CONV(pix.y);
+        TypeOut pixU = (TypeOut)BIT_DEPTH_CONV(pix.x);
+        TypeOut pixV = (TypeOut)BIT_DEPTH_CONV(pix.z);
+        STORE(dstY, dst_x, dst_y, pixY);
+        STORE(dstU, dst_x, dst_y, pixU);
+        STORE(dstV, dst_x, dst_y, pixV);
+    }
+}
+
 __kernel void kernel_crop_rgb32_rgb(
 #if IMAGE_DST
     __write_only image2d_t dstR,
@@ -2289,6 +2363,72 @@ __kernel void kernel_crop_yuv444_ayuv(
         pix.y = BIT_DEPTH_CONV(pixU);
         pix.x = BIT_DEPTH_CONV(pixV);
         STORE_AYUV(dst, dst_x, dst_y, pix);
+    }
+}
+
+__kernel void kernel_crop_yuv444_y410(
+    __global uchar *dst,
+    int dstPitch,
+    int dstWidth,
+    int dstHeight,
+#if IMAGE_SRC
+    __read_only image2d_t srcY,
+    __read_only image2d_t srcU,
+    __read_only image2d_t srcV,
+#else
+    __global uchar *srcY,
+    __global uchar *srcU,
+    __global uchar *srcV,
+#endif
+    int srcPitch,
+    int srcWidth,
+    int srcHeight,
+    int cropX,
+    int cropY
+) {
+    const int dst_x = get_global_id(0);
+    const int dst_y = get_global_id(1);
+
+    if (dst_x < dstWidth && dst_y < dstHeight) {
+        const int loadx = dst_x + cropX;
+        const int loady = dst_y + cropY;
+        const uint pixY = (uint)BIT_DEPTH_CONV(LOAD(srcY, loadx, loady));
+        const uint pixU = (uint)BIT_DEPTH_CONV(LOAD(srcU, loadx, loady));
+        const uint pixV = (uint)BIT_DEPTH_CONV(LOAD(srcV, loadx, loady));
+        *(__global uint *)(&dst[dst_y * dstPitch + dst_x * sizeof(uint)]) = pixU | (pixY << 10) | (pixV << 20);
+    }
+}
+
+__kernel void kernel_crop_yuv444_y416(
+    __global uchar *dst,
+    int dstPitch,
+    int dstWidth,
+    int dstHeight,
+#if IMAGE_SRC
+    __read_only image2d_t srcY,
+    __read_only image2d_t srcU,
+    __read_only image2d_t srcV,
+#else
+    __global uchar *srcY,
+    __global uchar *srcU,
+    __global uchar *srcV,
+#endif
+    int srcPitch,
+    int srcWidth,
+    int srcHeight,
+    int cropX,
+    int cropY
+) {
+    const int dst_x = get_global_id(0);
+    const int dst_y = get_global_id(1);
+
+    if (dst_x < dstWidth && dst_y < dstHeight) {
+        const int loadx = dst_x + cropX;
+        const int loady = dst_y + cropY;
+        const ushort pixY = (ushort)BIT_DEPTH_CONV(LOAD(srcY, loadx, loady));
+        const ushort pixU = (ushort)BIT_DEPTH_CONV(LOAD(srcU, loadx, loady));
+        const ushort pixV = (ushort)BIT_DEPTH_CONV(LOAD(srcV, loadx, loady));
+        *(__global ushort4 *)(&dst[dst_y * dstPitch + dst_x * sizeof(ushort4)]) = (ushort4)(pixU, pixY, pixV, 0);
     }
 }
 
