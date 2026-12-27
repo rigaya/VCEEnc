@@ -1,5 +1,19 @@
 # VCEEnc Release Notes
 
+## 9.26
+
+- Add [--vpp-mosquitonr](./VCEEncC_Options.en.md#--vpp-mosquitonr-param1value1param2value2) to reduce mosquito noise around edges.
+- Optimize [--vpp-kfm](./VCEEncC_Options.en.md#--vpp-kfm-param1value1param2value2), [--vpp-rtgmc](./VCEEncC_Options.en.md#--vpp-rtgmc-param1value1), [--vpp-degrain](./VCEEncC_Options.en.md#--vpp-degrain-param1value1), [--vpp-nnedi](./VCEEncC_Options.en.md#--vpp-nnedi-param1value1param2value2), and [--vpp-bm3d](./VCEEncC_Options.en.md#--vpp-bm3d-param1value1param2value2).
+- Optimize [--vpp-nnedi](./VCEEncC_Options.en.md#--vpp-nnedi-param1value1param2value2) prediction on RDNA 3/4 with WMMA.
+- Fix asymmetric interpolation weights in OpenCL bilinear downscale. ([--vpp-resize](./VCEEncC_Options.en.md#--vpp-resize-string))
+- Fix OpenCL resize truncating instead of rounding, which prevented Jinc from outputting the maximum value. ([--vpp-resize](./VCEEncC_Options.en.md#--vpp-resize-string)) ( QSVEnc#356 )
+- Limit the timestamp check for HDR10+ copy to [--avhw](./VCEEncC_Options.en.md#--avhw). ([--dhdr10-info copy](./VCEEncC_Options.en.md#--dhdr10-info-copy-hevc-av1))
+- Fix [--vpp-bm3d](./VCEEncC_Options.en.md#--vpp-bm3d-param1value1param2value2) rejecting 16-bit internal format. ( QSVEnc#355 )
+- Fix a crash when [--data-copy](./VCEEncC_Options.en.md#--data-copy-intstringintstring) is used with an input that has a tmcd track. ( NVEnc#829 )
+- Fix overflow of near-maximum values when converting from 16-bit to a lower bit depth.
+- Fix [--vpp-kfm](./VCEEncC_Options.en.md#--vpp-kfm-param1value1param2value2) VFR tail and shutdown handling.
+- Fix OpenCL copy races and crop-region handling.
+
 ## 9.25
 
 - Add [--dynamic-rc](./VCEEncC_Options.en.md#--dynamic-rc-rangeparamvalue) to change rate control parameters in a range of input frames or presentation timestamps.
