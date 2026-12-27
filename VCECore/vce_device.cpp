@@ -112,6 +112,20 @@ VCEDevice::VCEDevice(shared_ptr<RGYLog> &log, amf::AMFFactory *factory, amf::AMF
 }
 
 VCEDevice::~VCEDevice() {
+    if (m_context) {
+        // AMFが参照するOpenCLとVulkanのデバイスが有効なうちに、コンテキストを終了する。
+        PrintMes(RGY_LOG_DEBUG, _T("Closing AMF capabilities...\n"));
+        m_filterCaps.clear();
+        m_decCaps.clear();
+        m_encCaps.clear();
+        PrintMes(RGY_LOG_DEBUG, _T("Terminating AMF context...\n"));
+        const auto res = m_context->Terminate();
+        if (res != AMF_OK) {
+            PrintMes(RGY_LOG_DEBUG, _T("AMF context termination returned %s.\n"), AMFRetString(res));
+        }
+        m_context = nullptr;
+        PrintMes(RGY_LOG_DEBUG, _T("Closed AMF context.\n"));
+    }
 }
 
 #if (ENABLE_PROBE_BUILD || ENABLE_VAAPI) && ENABLE_VULKAN
