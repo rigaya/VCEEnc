@@ -2243,6 +2243,25 @@ protected:
     std::mutex m_outputMutex;
     std::deque<std::unique_ptr<PipelineTaskOutput>> m_outputQueue;
     bool m_drainSent;
+    std::atomic<uint64_t> m_outputCount{0};
+    struct OutputWait {
+        uint64_t count = 0;
+        std::chrono::steady_clock::time_point since{};
+    };
+    OutputWait m_drainWait;
+
+    // GPUリセット後にAMFが入力待ちを返し続ける場合がある。出力が進む限りは待機を続ける。
+    bool outputTimedOut(OutputWait& wait, const TCHAR *operation) {
+        const auto count = m_outputCount.load();
+        const auto now = std::chrono::steady_clock::now();
+        if (wait.since == std::chrono::steady_clock::time_point{} || wait.count != count) {
+            wait = { count, now };
+        } else if (now - wait.since >= std::chrono::seconds(60)) {
+            PrintMes(RGY_LOG_ERROR, _T("AMF %s stalled for 60 seconds without encoder output.\n"), operation);
+            return true;
+        }
+        return false;
+    }
     std::thread m_inputThread;
     std::atomic<bool> m_abortInput;
     std::atomic<RGY_ERR> m_inputStatus;
@@ -2398,6 +2417,7 @@ public:
                     if (bitstream) {
                         std::lock_guard<std::mutex> lock(m_outputMutex);
                         m_outputQueue.push_back(std::make_unique<PipelineTaskOutputBitstream>(bitstream));
+                        ++m_outputCount;
                     }
                 } else if (sts == RGY_ERR_MORE_SURFACE) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2484,6 +2504,7 @@ public:
                 return RGY_ERR_DEVICE_FAILED;
             }
             if (ar == AMF_INPUT_FULL) {
+                if (outputTimedOut(m_drainWait, _T("Drain"))) return RGY_ERR_GPU_HANG;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
@@ -2501,6 +2522,7 @@ public:
         // それ以外のエラーはそのまま伝播してエンコード終了させる (リセットしてはならない。
         // 最終ドレイン経路が m_outputStatus をそのまま返すのと同じ理由)。
         while (!m_outputFinished) {
+            if (outputTimedOut(m_drainWait, _T("QueryOutput"))) return RGY_ERR_GPU_HANG;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         const auto outputStatus = m_outputStatus.load();
@@ -2515,6 +2537,7 @@ public:
         m_outputFinished = false;
         m_outputStatus = RGY_ERR_NONE;
         m_drainSent = false;
+        m_drainWait = {};
         // 新コンポーネントの生成 (旧コンポーネントの破棄はVCECore側のコールバック内で行い、
         // 二重破棄を避ける)。失敗したらエラーを返してエンコード終了 (QSVEncの再起動失敗扱いと同じ)。
         amf::AMFComponentPtr newEnc;
@@ -2534,6 +2557,7 @@ public:
     }
 
     RGY_ERR submitSurface(amf::AMFSurfacePtr pSurface) {
+        OutputWait wait;
         for (;;) {
             if (m_abortInput) return RGY_ERR_ABORTED;
             if (m_outputFinished) {
@@ -2562,6 +2586,7 @@ public:
 #endif
                 return err_to_rgy(ar);
             }
+            if (outputTimedOut(wait, _T("SubmitInput"))) return RGY_ERR_GPU_HANG;
         }
     }
 
@@ -2693,6 +2718,7 @@ public:
                     return RGY_ERR_DEVICE_FAILED;
                 }
                 if (ar == AMF_INPUT_FULL) {
+                    if (outputTimedOut(m_drainWait, _T("Drain"))) return RGY_ERR_GPU_HANG;
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     return RGY_ERR_MORE_SURFACE;
                 }
@@ -2707,6 +2733,7 @@ public:
                 if (m_stopwatch) m_stopwatch->add(0, 3);
             }
             if (!m_outputFinished) {
+                if (outputTimedOut(m_drainWait, _T("QueryOutput"))) return RGY_ERR_GPU_HANG;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 return RGY_ERR_MORE_SURFACE;
             }

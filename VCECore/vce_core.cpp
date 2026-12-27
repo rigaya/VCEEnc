@@ -3720,6 +3720,16 @@ RGY_ERR VCECore::AddFilterOpenCL(std::vector<std::unique_ptr<RGYFilter>>&clfilte
     return RGY_ERR_UNSUPPORTED;
 }
 
+AMF_RESULT VCECore::initAMFEncoderComponent(amf::AMFComponentPtr& encoder, amf::AMF_SURFACE_FORMAT format) {
+    // AV1の事前解析などでAMF内部から例外が伝播する場合も、通常の初期化失敗として扱う。
+    try {
+        return encoder->Init(format, m_encWidth, m_encHeight);
+    } catch (const std::exception& ex) {
+        PrintMes(RGY_LOG_ERROR, _T("AMF encoder initialization exception: %s.\n"), char_to_tstring(ex.what()).c_str());
+        return AMF_FAIL;
+    }
+}
+
 RGY_ERR VCECore::initEncoder(VCEParam *prm) {
     RGY_PROBE(rgy_probe::event("encoder_init"));
 #if ENABLE_VAAPI
@@ -4411,7 +4421,7 @@ RGY_ERR VCECore::initEncoder(VCEParam *prm) {
     m_params.Apply(m_pEncoder, AMF_PARAM_DYNAMIC, m_pLog.get());
     PrintMes(RGY_LOG_DEBUG, _T("pushed dynamic params.\n"));
 
-    if (AMF_OK != (res = m_pEncoder->Init(formatIn, m_encWidth, m_encHeight))) {
+    if (AMF_OK != (res = initAMFEncoderComponent(m_pEncoder, formatIn))) {
 #if ENABLE_PROBE_BUILD
         rgy_probe::remember_failure(rgy_probe::failure(res == AMF_CODEC_NOT_SUPPORTED ? "unsupported_codec" : "encoder_init_failed",
             "AMFComponent::Init", static_cast<int>(res), rgy_probe::utf8(AMFRetString(res))));
@@ -4591,7 +4601,7 @@ RGY_ERR VCECore::replaceEncoderComponent(const VCERCParam *rc, amf::AMFComponent
     params.Apply(newEnc, AMF_PARAM_DYNAMIC, m_pLog.get());
 
     const amf::AMF_SURFACE_FORMAT formatIn = csp_rgy_to_enc(m_encCSP);
-    if (AMF_OK != (res = newEnc->Init(formatIn, m_encWidth, m_encHeight))) {
+    if (AMF_OK != (res = initAMFEncoderComponent(newEnc, formatIn))) {
         PrintMes(RGY_LOG_ERROR, _T("Failed to initalize encoder on dynamic-rc switch: %s.\n"), AMFRetString(res));
         newEnc = nullptr;
         return err_to_rgy(res);
@@ -6333,7 +6343,6 @@ RGY_ERR VCECore::run2() {
             }
         }
     }
-    const auto metricSucceeded = metricErr == RGY_ERR_NONE && isNormalPipelineStatus(err);
 
     //vpp-perf-monitor
     std::vector<std::pair<tstring, double>> filter_result;
@@ -6401,8 +6410,19 @@ RGY_ERR VCECore::run2() {
 
     PrintMes(RGY_LOG_DEBUG, _T("Waiting for writer to finish...\n"));
     const auto writerErr = m_pFileWriter->WaitFin();
+#if ENABLE_AVSW_READER
+    // ビットストリームのmuxでは最初の映像フレームでヘッダを書くため、出力スレッド終了後も0件なら正常なファイルにならない。
+    if (isNormalPipelineStatus(err) && dynamic_cast<RGYOutputAvcodec *>(m_pFileWriter.get()) != nullptr
+        && m_pFileWriter->getOutType() == OUT_TYPE_BITSTREAM && m_pStatus->GetEncodeData().frameOut == 0) {
+        PrintMes(RGY_LOG_ERROR, _T("No video frames were written to the output container.\n"));
+        err = RGY_ERR_UNKNOWN;
+    }
+#endif
+    if (isNormalPipelineStatus(err) && writerErr != RGY_ERR_NONE) {
+        err = writerErr;
+    }
     PrintMes(RGY_LOG_DEBUG, _T("Write results...\n"));
-    if (m_videoQualityMetric && metricSucceeded) {
+    if (m_videoQualityMetric && metricErr == RGY_ERR_NONE && isNormalPipelineStatus(err)) {
         PrintMes(RGY_LOG_DEBUG, _T("Write video quality metric results...\n"));
         m_videoQualityMetric->showResult();
     }

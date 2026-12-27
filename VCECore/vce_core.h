@@ -137,6 +137,7 @@ protected:
         RGYFrameInfo & inputFrame, const VppType vppType, const VCEParam *prm, const sInputCrop * crop, const std::pair<int, int> resize, VideoVUIInfo& vuiInfo);
     virtual RGY_ERR createOpenCLCopyFilterForPreVideoMetric(const VCEParam *inputParam);
     virtual RGY_ERR initChapters(VCEParam *prm);
+    AMF_RESULT initAMFEncoderComponent(amf::AMFComponentPtr& encoder, amf::AMF_SURFACE_FORMAT format);
     virtual RGY_ERR initEncoder(VCEParam *prm);
     // --dynamic-rc ゾーンの検証と正規化 (デバイス対応チェック・ビットレートクランプ・無効ゾーンの除去)
     // 有効なゾーンのみ m_dynamicRC に充填する。無効なゾーンは検証済みゾーンから除去される
