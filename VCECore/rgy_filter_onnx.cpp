@@ -250,8 +250,7 @@ RGY_ERR RGYFilterOnnx::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog
         // auto path-through would stamp each output with the current input's
         // timestamp/id (wrong during the delay) and with -1 at flush. Clear those
         // bits; run_filter stamps timestamp/duration/picstruct/inputFrameId per output.
-        m_pathThrough = (FILTER_PATHTHROUGH_FRAMEINFO)(m_pathThrough &
-            (~(uint32_t)(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS)));
+        m_pathThrough = FILTER_PATHTHROUGH_NONE;
     }
     else if (m_inC == 1 && m_outC == 1) m_io = OnnxIO::LumaSR;
     else if (m_inC == 2 && m_outC == 1) m_io = OnnxIO::GrayNoise;
@@ -1142,6 +1141,7 @@ RGY_ERR RGYFilterOnnx::runMask(const RGYFrameInfo *pInputFrame, RGYFrameInfo **p
         out->duration = pInputFrame->duration;
         out->flags = pInputFrame->flags;
         out->inputFrameId = pInputFrame->inputFrameId;
+        out->dataList = pInputFrame->dataList;
         ppOutputFrames[0] = out;
         *pOutputFrameNum = 1;
         return RGY_ERR_NONE;
@@ -1190,6 +1190,7 @@ RGY_ERR RGYFilterOnnx::runTemporal(const RGYFrameInfo *pInputFrame, RGYFrameInfo
         rf.picstruct = pInputFrame->picstruct;
         rf.flags = pInputFrame->flags;
         rf.inputFrameId = pInputFrame->inputFrameId;
+        rf.dataList = pInputFrame->dataList;
 
         m_ring.push_back(std::move(rf));
         m_recvCount++;
@@ -1265,6 +1266,7 @@ RGY_ERR RGYFilterOnnx::emitTemporalOutput(int64_t outIdx, RGYFrameInfo **ppOutpu
     coreFrame->duration     = centre.duration;
     coreFrame->flags        = centre.flags;
     coreFrame->inputFrameId = centre.inputFrameId;
+    coreFrame->dataList = centre.dataList;
 
     if (!m_postResize) {
         ppOutputFrames[0] = coreFrame;

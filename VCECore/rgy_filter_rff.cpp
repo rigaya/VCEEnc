@@ -104,7 +104,7 @@ RGY_ERR RGYFilterRff::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYLog>
         m_prevInputFlags = RGY_FRAME_FLAG_NONE;
     }
 
-    m_pathThrough &= (~(FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS | FILTER_PATHTHROUGH_TIMESTAMP));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
 
     //コピーを保存
     setFilterInfo(prm->print());
@@ -249,6 +249,7 @@ RGY_ERR RGYFilterRff::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo *
             ppOutputFrames[0]->timestamp += m_ptsOffset;
 
             ppOutputFrames[1]->picstruct = outputPicstruct;
+            ppOutputFrames[1]->dataList = pInputFrame->dataList;
             ppOutputFrames[1]->duration = input_duration - m_ptsOffset - ppOutputFrames[0]->duration;
             ppOutputFrames[1]->timestamp = ppOutputFrames[0]->timestamp + ppOutputFrames[0]->duration;
             m_ptsOffset = 0;

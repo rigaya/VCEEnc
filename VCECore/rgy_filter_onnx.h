@@ -157,6 +157,7 @@ protected:
         RGY_PICSTRUCT   picstruct;
         RGY_FRAME_FLAGS flags;
         int             inputFrameId;
+        std::vector<std::shared_ptr<RGYFrameData>> dataList;
     };
     std::deque<RingFrame> m_ring;    // most recent up-to-T frames (oldest at front)
     int64_t m_ringBaseIdx;           // global frame index of m_ring.front()

@@ -190,8 +190,7 @@ RGY_ERR RGYFilterRifeOV::init(shared_ptr<RGYFilterParam> pParam, shared_ptr<RGYL
     // Multi-out filter (1-in / multi-out): the framework's auto path-through for
     // timestamp / picstruct / flags only works for 1-in/1-out, so clear those bits;
     // run_filter stamps timestamp / duration / picstruct / inputFrameId per output.
-    m_pathThrough = (FILTER_PATHTHROUGH_FRAMEINFO)(m_pathThrough &
-        (~(uint32_t)(FILTER_PATHTHROUGH_TIMESTAMP | FILTER_PATHTHROUGH_PICSTRUCT | FILTER_PATHTHROUGH_FLAGS)));
+    m_pathThrough = FILTER_PATHTHROUGH_NONE;
 
     m_fpsConv = prm->fps.is_valid() && prm->fps.n() > 0 && prm->fps.d() > 0;
     if (m_fpsConv) {
@@ -371,6 +370,7 @@ RGY_ERR RGYFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInf
                 out->duration = (int64_t)((double)m_prevDuration * (double)m_ratioNum / (double)m_ratioDen + 0.5);
                 out->picstruct = m_prevYuv->frame.picstruct;
                 out->inputFrameId = m_prevYuv->frame.inputFrameId;
+                out->dataList = m_prevYuv->frame.dataList;
                 ppOutputFrames[0] = out;
                 *pOutputFrameNum = 1;
                 m_outIdx++;
@@ -399,6 +399,7 @@ RGY_ERR RGYFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInf
             : pInputFrame->duration;
         ppOutputFrames[0]->picstruct = pInputFrame->picstruct;
         ppOutputFrames[0]->inputFrameId = pInputFrame->inputFrameId;
+        ppOutputFrames[0]->dataList = pInputFrame->dataList;
         *pOutputFrameNum = 1;
         m_inIdx = 0;
         m_outIdx = 1;
@@ -409,6 +410,7 @@ RGY_ERR RGYFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInf
             m_prevYuv->frame.duration = pInputFrame->duration;
             m_prevYuv->frame.picstruct = pInputFrame->picstruct;
             m_prevYuv->frame.inputFrameId = pInputFrame->inputFrameId;
+            m_prevYuv->frame.dataList = pInputFrame->dataList;
         }
         m_prevRGB = m_currRGB;
         m_prevTimestamp = pInputFrame->timestamp;
@@ -445,6 +447,7 @@ RGY_ERR RGYFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInf
             out->duration = outDur;
             out->picstruct = pInputFrame->picstruct;
             out->inputFrameId = pInputFrame->inputFrameId;
+            out->dataList = pInputFrame->dataList;
             ppOutputFrames[k] = out;
         }
         *pOutputFrameNum = nOut;
@@ -454,6 +457,7 @@ RGY_ERR RGYFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInf
         m_prevYuv->frame.duration = pInputFrame->duration;
         m_prevYuv->frame.picstruct = pInputFrame->picstruct;
         m_prevYuv->frame.inputFrameId = pInputFrame->inputFrameId;
+        m_prevYuv->frame.dataList = pInputFrame->dataList;
         m_prevRGB.swap(m_currRGB);
         m_prevTimestamp = pInputFrame->timestamp;
         m_prevDuration = pInputFrame->duration;
@@ -475,6 +479,7 @@ RGY_ERR RGYFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInf
         out->duration  = (spanDur > 0) ? (spanDur / m_multi) : pInputFrame->duration;
         out->picstruct = pInputFrame->picstruct;
         out->inputFrameId = pInputFrame->inputFrameId;
+        out->dataList = pInputFrame->dataList;
         ppOutputFrames[k - 1] = out;
     }
     // passthrough of the current frame (copied unchanged, no RGB round-trip).
@@ -485,6 +490,7 @@ RGY_ERR RGYFilterRifeOV::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInf
     passthru->duration  = (spanDur > 0) ? (spanDur / m_multi) : pInputFrame->duration;
     passthru->picstruct = pInputFrame->picstruct;
     passthru->inputFrameId = pInputFrame->inputFrameId;
+    passthru->dataList = pInputFrame->dataList;
     ppOutputFrames[m_multi - 1] = passthru;
 
     *pOutputFrameNum = m_multi;
