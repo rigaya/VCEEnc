@@ -61,6 +61,9 @@
       <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='RelProbe|x64'">AdvancedVectorExtensions</EnableEnhancedInstructionSet>
       <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Release|x64'">AdvancedVectorExtensions</EnableEnhancedInstructionSet>
     </ClCompile>
+    <ClCompile Include="convert_csp_avx512.cpp">
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions512</EnableEnhancedInstructionSet>
+    </ClCompile>
     <ClCompile Include="convert_csp_sse2.cpp" />
     <ClCompile Include="convert_csp_sse41.cpp" />
     <ClCompile Include="convert_csp_ssse3.cpp" />

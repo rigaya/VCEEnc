@@ -46,6 +46,7 @@
 #include "vce_core.h"
 #include "vce_cmd.h"
 #include "rgy_cmd_selftest.h"
+#include "convert_csp_selftest.h"
 #include "rgy_help_selftest_cases.h"
 #include "vce_help_codegen_cases.h"
 #include "rgy_preview_server.h"
@@ -370,6 +371,9 @@ int parse_print_options(const TCHAR *option_name, const TCHAR *arg1, const RGYPa
     if (IS_OPTION("check-environment")) {
         show_environment_info();
         return 1;
+    }
+    if (IS_OPTION("check-csp")) {
+        return csp_selftest::run(arg1[0] == _T('-') ? _T("") : arg1);
     }
     if (IS_OPTION("check-cmd-parse")) {
         // コマンドラインのパーサと生成の対応関係を自己診断する
