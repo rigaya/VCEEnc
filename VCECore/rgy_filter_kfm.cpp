@@ -938,6 +938,14 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
     // 約19%高速化するが、Xe以降の256GRF世代(Arc A310等)ではUVのWG並列度低下で逆効果になるため世代で使い分ける。
     const bool isIntelGen11OrOlder = (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12);
     m_analyzeIntelSg16 = (bitDepth == 8) && hasIntelSubgroups && hasIntelReqdSg && isIntelGen11OrOlder;
+    m_analyzeAmdSg = 0;
+#if ENCODER_VCEENC
+    if (!m_analyzeIntelSg16 && bitDepth == 8 && devInfo.vendor_id == 0x1002
+        && (subgroupSupport == RGYOpenCLSubGroupSupport::STD20KHR || subgroupSupport == RGYOpenCLSubGroupSupport::STD22)
+        && (devInfo.wavefront_width_amd == 32 || devInfo.wavefront_width_amd == 64)) {
+        m_analyzeAmdSg = devInfo.wavefront_width_amd;
+    }
+#endif
     for (size_t i = 0; i < KFM_RESOURCE_NAMES.size(); ++i) {
         auto programOptions = options;
         if (i == KFM_PROG_UCF) {
@@ -950,6 +958,8 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
             }
         } else if (i == KFM_PROG_ANALYZE && m_analyzeIntelSg16) {
             programOptions += " -D KFM_ANALYZE_SUBGROUP=2";
+        } else if (i == KFM_PROG_ANALYZE && m_analyzeAmdSg > 0) {
+            programOptions += strsprintf(" -cl-std=CL2.0 -D KFM_ANALYZE_AMD_SG=%d", m_analyzeAmdSg);
         }
         if (i == KFM_PROG_UCF && programOptions != options) {
             m_programs[i].set(m_cl->threadPool()->enqueue([
@@ -4891,12 +4901,24 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
                 && RGY_CSP_BIT_DEPTH[prevSrc0.csp] == 8
                 && pixelStep == 1 && pixelOffset == 0
                 && (curSrc0.pitch[0] & 3) == 0;
-            RGYWorkSize countLocal = useAnalyzeSg16 ? RGYWorkSize(16, 8) : RGYWorkSize(32, 8);
+            const bool useAnalyzeAmdSg = useFusedFMCount && !useAnalyzeSg16 && (m_analyzeAmdSg == 32 || m_analyzeAmdSg == 64)
+                && RGY_CSP_BIT_DEPTH[prevSrc0.csp] == 8
+                && pixelStep == 1 && pixelOffset == 0
+                && (curSrc0.pitch[0] & 3) == 0;
+            const int amdLocalX = m_analyzeAmdSg;
+            const int amdLocalY = (m_analyzeAmdSg > 0) ? (128 / m_analyzeAmdSg) : 4;
+            RGYWorkSize countLocal = useAnalyzeSg16
+                ? RGYWorkSize(16, 8)
+                : (useAnalyzeAmdSg ? RGYWorkSize(amdLocalX, amdLocalY) : RGYWorkSize(32, 8));
             RGYWorkSize countGlobal = useAnalyzeSg16
                 ? RGYWorkSize(divCeil(gridWidth - 1, 15) * 16, divCeil(gridHeight - 1, 2))
-                : RGYWorkSize(useFusedFMCount ? (divCeil(gridWidth - 1, 31) * 32) : (gridWidth - 1), gridHeight - 1);
+                : (useAnalyzeAmdSg
+                    ? RGYWorkSize(divCeil(gridWidth - 1, amdLocalX - 1) * amdLocalX, divCeil(gridHeight - 1, 2))
+                    : RGYWorkSize(useFusedFMCount ? (divCeil(gridWidth - 1, 31) * 32) : (gridWidth - 1), gridHeight - 1));
             if (useFusedFMCount) {
-                const char *countKernel = useAnalyzeSg16 ? "kernel_kfm_analyze_count_cmflags_clean_sg16" : "kernel_kfm_analyze_count_cmflags_clean";
+                const char *countKernel = useAnalyzeSg16
+                    ? "kernel_kfm_analyze_count_cmflags_clean_sg16"
+                    : (useAnalyzeAmdSg ? "kernel_kfm_analyze_count_cmflags_clean_amd" : "kernel_kfm_analyze_count_cmflags_clean");
                 sts = m_programs[KFM_PROG_ANALYZE].get()->kernel(countKernel).config(queue, countLocal, countGlobal, { prevCountEvent }, &countEvent).launch(
                     (cl_mem)pending.countBuf->mem(),
                     dstOffset,
