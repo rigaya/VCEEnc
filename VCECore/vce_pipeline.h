@@ -2296,7 +2296,7 @@ protected:
     std::function<RGY_ERR(const VCERCParam *, amf::AMFComponentPtr &)> m_replaceEncoder;
     // 現在適用中のRCゾーンインデックス (-1 = 基本設定)
     int m_appliedDynamicRC;
-    static constexpr size_t INPUT_QUEUE_DEPTH = 6;
+    static constexpr size_t INPUT_QUEUE_DEPTH = 24;
 public:
     PipelineTaskAMFEncode(
         amf::AMFComponentPtr enc, RGY_CODEC encCodec, AMFParams& encParams, amf::AMFContextPtr context, int outMaxQueueSize,
