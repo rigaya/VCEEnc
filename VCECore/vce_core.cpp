@@ -5246,8 +5246,13 @@ RGY_ERR VCECore::initPipeline(VCEParam *prm) {
     if (m_pDecoder) {
         m_pipelineTasks.push_back(std::make_unique<PipelineTaskAMFDecode>(m_pDecoder, m_dev->context(), parallelEncEndPts, 1, m_pFileReader.get(), m_pLog));
     } else {
+        const bool enableAsyncInputPrefetch =
+            m_pFileWriterListAudio.empty()
+            && !hasFilterForStreams(m_vpFilters)
+            && parallelEncEndPts < 0
+            && !m_pFileReader->previewWindowEnabled();
         m_pipelineTasks.push_back(std::make_unique<PipelineTaskInput>(m_dev->context(), parallelEncEndPts, 0, m_pFileReader.get(), m_dev->cl(),
-            prm->common.adaptResolution.first, prm->common.adaptResolution.second, m_pLog));
+            prm->common.adaptResolution.first, prm->common.adaptResolution.second, m_pLog, enableAsyncInputPrefetch));
     }
     if (m_pFileWriterListAudio.size() > 0 || hasFilterForStreams(m_vpFilters)) {
         m_pipelineTasks.push_back(std::make_unique<PipelineTaskAudio>(m_dev->context(), m_pFileReader.get(), m_AudioReaders, m_pFileWriterListAudio, m_vpFilters, 0, m_pLog));

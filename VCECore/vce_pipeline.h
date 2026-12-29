@@ -811,13 +811,40 @@ class PipelineTaskInput : public PipelineTask {
     int m_adaptResolutionMaxWidth;
     int m_adaptResolutionMaxHeight;
     std::unique_ptr<RGYOpenCLQueue> m_uploadQueue;
+#if defined(__linux__)
+    // Linux OpenCL入力向け: メインスレッドのGPU投入とSWデコード+CPU色空間変換を並列化するための先読みスレッド。
+    // OpenCLのmap/unmapとworkSurfs操作はメインスレッドのみで行い、ワーカースレッドはmap済みバッファへのLoadNextFrameのみを行う。
+    static constexpr size_t PREFETCH_DEPTH = 3;
+    struct PrefetchSlot {
+        PipelineTaskSurface surfWork;
+        int surfaceWidth = 0;
+        int surfaceHeight = 0;
+        RGY_ERR err = RGY_ERR_NONE;
+        int readerWidth = 0;
+        int readerHeight = 0;
+    };
+    bool m_enableAsyncPrefetch;
+    std::thread m_prefetchThread;
+    std::mutex m_prefetchMutex;
+    std::condition_variable m_prefetchCv;
+    std::deque<PrefetchSlot> m_emptyPrefetchQueue;
+    std::deque<PrefetchSlot> m_filledPrefetchQueue;
+    size_t m_prefetchInFlight;
+    bool m_prefetchStop;
+    bool m_prefetchWorkerEof;
+#endif
 public:
     PipelineTaskInput(amf::AMFContextPtr context, int64_t endPts, int outMaxQueueSize, RGYInput *input, std::shared_ptr<RGYOpenCLContext> cl,
-        int adaptResolutionMaxWidth, int adaptResolutionMaxHeight, std::shared_ptr<RGYLog> log)
+        int adaptResolutionMaxWidth, int adaptResolutionMaxHeight, std::shared_ptr<RGYLog> log, bool enableAsyncPrefetch = false)
         : PipelineTask(PipelineTaskType::INPUT, context, outMaxQueueSize, log), m_input(input), m_cl(cl), m_endPts(endPts),
         m_lastInputWidth(0), m_lastInputHeight(0),
-        m_adaptResolutionMaxWidth(adaptResolutionMaxWidth), m_adaptResolutionMaxHeight(adaptResolutionMaxHeight), m_uploadQueue() {
-
+        m_adaptResolutionMaxWidth(adaptResolutionMaxWidth), m_adaptResolutionMaxHeight(adaptResolutionMaxHeight), m_uploadQueue()
+#if defined(__linux__)
+        , m_enableAsyncPrefetch(enableAsyncPrefetch), m_prefetchThread(), m_prefetchMutex(), m_prefetchCv(),
+        m_emptyPrefetchQueue(), m_filledPrefetchQueue(), m_prefetchInFlight(0), m_prefetchStop(false), m_prefetchWorkerEof(false)
+#endif
+    {
+        (void)enableAsyncPrefetch;
     };
     // リーダーが出力するフレームの解像度を得る (avsw入力の解像度変更追従で使用)
     // GetInputFrameInfo()のsrcWidth/srcHeightはcrop適用前の値だが、このタスクは getInputCodec() == RGY_CODEC_UNKNOWN のときのみ生成される
@@ -840,6 +867,9 @@ public:
         }
     }
     virtual ~PipelineTaskInput() {
+#if defined(__linux__)
+        stopPrefetchThread();
+#endif
         if (m_uploadQueue) {
             // 異常終了時に残ったmapも、専用キューが有効な間に解放して完了させる。
             m_outQeueue.clear();
@@ -847,6 +877,13 @@ public:
             m_uploadQueue->finish();
         }
     };
+    virtual int additionalOutputSurfaces() const override {
+#if defined(__linux__)
+        return m_enableAsyncPrefetch ? (int)PREFETCH_DEPTH : 0;
+#else
+        return 0;
+#endif
+    }
     virtual void setStopWatch() override {
         m_stopwatch = std::make_unique<PipelineTaskStopWatch>(
             std::vector<tstring>{ _T("getWorkSurf"), _T("queueMapBuffer"), _T("LoadNextFrame"), _T("unmapBuffer") },
@@ -864,7 +901,200 @@ public:
         info.height = std::max(info.height, m_adaptResolutionMaxHeight);
         return std::make_pair(info, m_outMaxQueueSize);
     };
+#if defined(__linux__)
+    void startPrefetchThread() {
+        if (m_prefetchThread.joinable()) return;
+        m_prefetchStop = false;
+        m_prefetchWorkerEof = false;
+        m_prefetchThread = std::thread([this]() {
+            for (;;) {
+                PrefetchSlot slot;
+                {
+                    std::unique_lock<std::mutex> lock(m_prefetchMutex);
+                    m_prefetchCv.wait(lock, [this]() { return m_prefetchStop || !m_emptyPrefetchQueue.empty(); });
+                    if (m_prefetchStop) break;
+                    slot = std::move(m_emptyPrefetchQueue.front());
+                    m_emptyPrefetchQueue.pop_front();
+                }
+                auto mappedframe = slot.surfWork.cl()->mappedHost();
+                auto err = m_input->LoadNextFrame(mappedframe);
+                if (err != RGY_ERR_NONE) {
+                    if (err == RGY_ERR_MORE_DATA) {
+                        err = RGY_ERR_MORE_BITSTREAM;
+                    } else {
+                        PrintMes(RGY_LOG_ERROR, _T("Error in reader: %s.\n"), get_err_mes(err));
+                    }
+                    slot.err = err;
+                } else {
+                    const auto [rw, rh] = getReaderOutputResolution();
+                    slot.readerWidth = rw;
+                    slot.readerHeight = rh;
+                    slot.err = RGY_ERR_NONE;
+                }
+                const bool reachedEnd = (slot.err != RGY_ERR_NONE);
+                {
+                    std::lock_guard<std::mutex> lock(m_prefetchMutex);
+                    m_filledPrefetchQueue.push_back(std::move(slot));
+                    if (reachedEnd) {
+                        m_prefetchWorkerEof = true;
+                    }
+                }
+                m_prefetchCv.notify_all();
+                if (reachedEnd) break;
+            }
+        });
+    }
+
+    void stopPrefetchThread() {
+        {
+            std::lock_guard<std::mutex> lock(m_prefetchMutex);
+            m_prefetchStop = true;
+        }
+        m_prefetchCv.notify_all();
+        if (m_prefetchThread.joinable()) {
+            m_prefetchThread.join();
+        }
+        auto unmapRemaining = [&](std::deque<PrefetchSlot>& q) {
+            while (!q.empty()) {
+                auto slot = std::move(q.front());
+                q.pop_front();
+                if (slot.surfWork != nullptr && slot.surfWork.cl() != nullptr && m_uploadQueue) {
+                    auto clframe = slot.surfWork.cl();
+                    clframe->unmapBuffer(*m_uploadQueue);
+                    m_uploadQueue->flush();
+                    clframe->mapWait();
+                    clframe->frame.width = slot.surfaceWidth;
+                    clframe->frame.height = slot.surfaceHeight;
+                }
+            }
+        };
+        unmapRemaining(m_emptyPrefetchQueue);
+        unmapRemaining(m_filledPrefetchQueue);
+        m_prefetchInFlight = 0;
+    }
+
+    RGY_ERR refillPrefetchSlots(const size_t targetDepth) {
+        while (m_prefetchInFlight < targetDepth) {
+            {
+                std::lock_guard<std::mutex> lock(m_prefetchMutex);
+                if (m_prefetchWorkerEof) break;
+            }
+            PipelineTaskSurface surfWork = (m_prefetchInFlight == 0) ? getWorkSurf() : m_workSurfs.getFreeSurf();
+            if (surfWork == nullptr) {
+                break;
+            }
+            auto clframe = surfWork.cl();
+            const int surfaceWidth = clframe->frame.width;
+            const int surfaceHeight = clframe->frame.height;
+            if (m_workSurfAllocHeight > 0
+                && (clframe->frame.width != m_workSurfAllocWidth || clframe->frame.height != m_workSurfAllocHeight)) {
+                clframe->frame.width = m_workSurfAllocWidth;
+                clframe->frame.height = m_workSurfAllocHeight;
+            }
+            auto err = clframe->queueMapBuffer(*m_uploadQueue, CL_MAP_WRITE);
+            if (err != RGY_ERR_NONE) {
+                clframe->frame.width = surfaceWidth;
+                clframe->frame.height = surfaceHeight;
+                PrintMes(RGY_LOG_ERROR, _T("Failed to map buffer: %s.\n"), get_err_mes(err));
+                return err;
+            }
+            err = m_uploadQueue->flush();
+            if (err != RGY_ERR_NONE) return err;
+            err = clframe->mapWait();
+            if (err != RGY_ERR_NONE) return err;
+
+            PrefetchSlot slot;
+            slot.surfWork = std::move(surfWork);
+            slot.surfaceWidth = surfaceWidth;
+            slot.surfaceHeight = surfaceHeight;
+            {
+                std::lock_guard<std::mutex> lock(m_prefetchMutex);
+                m_emptyPrefetchQueue.push_back(std::move(slot));
+                m_prefetchInFlight++;
+            }
+            m_prefetchCv.notify_all();
+        }
+        return RGY_ERR_NONE;
+    }
+
+    RGY_ERR LoadNextFrameCLPrefetch() {
+        if (!m_uploadQueue) {
+            m_uploadQueue = std::make_unique<RGYOpenCLQueue>(m_cl->createQueue(
+                m_cl->queue().devid(), m_cl->queue().getProperties() & CL_QUEUE_PROFILING_ENABLE));
+            if (m_uploadQueue->get() == nullptr) return RGY_ERR_DEVICE_FAILED;
+        }
+        startPrefetchThread();
+        auto refillErr = refillPrefetchSlots(PREFETCH_DEPTH);
+        if (refillErr != RGY_ERR_NONE) {
+            stopPrefetchThread();
+            return refillErr;
+        }
+        PrefetchSlot slot;
+        {
+            std::unique_lock<std::mutex> lock(m_prefetchMutex);
+            m_prefetchCv.wait(lock, [this]() { return !m_filledPrefetchQueue.empty() || m_prefetchStop || m_prefetchWorkerEof; });
+            if (m_filledPrefetchQueue.empty()) {
+                return m_prefetchWorkerEof ? RGY_ERR_MORE_BITSTREAM : RGY_ERR_ABORTED;
+            }
+            slot = std::move(m_filledPrefetchQueue.front());
+            m_filledPrefetchQueue.pop_front();
+            if (m_prefetchInFlight > 0) {
+                m_prefetchInFlight--;
+            }
+        }
+        auto clframe = slot.surfWork.cl();
+        auto mappedframe = clframe->mappedHost();
+        auto err = slot.err;
+        clframe->setPropertyFrom(mappedframe);
+        auto clerr = clframe->unmapBuffer(*m_uploadQueue);
+        if (clerr != RGY_ERR_NONE) {
+            PrintMes(RGY_LOG_ERROR, _T("Failed to unmap buffer: %s.\n"), get_err_mes(clerr));
+            if (err == RGY_ERR_NONE) {
+                err = clerr;
+            }
+        }
+        if (clerr == RGY_ERR_NONE) {
+            clerr = m_uploadQueue->flush();
+            if (clerr == RGY_ERR_NONE) clerr = clframe->mapWait();
+            if (err == RGY_ERR_NONE && clerr != RGY_ERR_NONE) err = clerr;
+        }
+        if (err == RGY_ERR_NONE) {
+            printInputResolutionChange(slot.readerWidth, slot.readerHeight);
+            clframe->frame.width = slot.readerWidth;
+            clframe->frame.height = slot.readerHeight;
+        } else {
+            clframe->frame.width = slot.surfaceWidth;
+            clframe->frame.height = slot.surfaceHeight;
+        }
+        if (m_endPts >= 0
+            && (int64_t)mappedframe->timestamp() != AV_NOPTS_VALUE
+            && (int64_t)mappedframe->timestamp() >= m_endPts) {
+            stopPrefetchThread();
+            return RGY_ERR_MORE_BITSTREAM;
+        }
+        if (err != RGY_ERR_NONE) {
+            stopPrefetchThread();
+            return err;
+        }
+        slot.surfWork.frame()->setDuration(mappedframe->duration());
+        slot.surfWork.frame()->setTimestamp(mappedframe->timestamp());
+        slot.surfWork.frame()->setInputFrameId(mappedframe->inputFrameId());
+        slot.surfWork.frame()->setPicstruct(mappedframe->picstruct());
+        slot.surfWork.frame()->setFlags(mappedframe->flags());
+        slot.surfWork.frame()->setDataList(mappedframe->dataList());
+        slot.surfWork.frame()->setInputFrameId(m_inFrames++);
+        m_outQeueue.push_back(std::make_unique<PipelineTaskOutputSurf>(slot.surfWork));
+        // 次フレームを即座にワーカーへ補充し、後段のGPU処理と並列デコードを継続する。
+        refillPrefetchSlots(PREFETCH_DEPTH);
+        return RGY_ERR_NONE;
+    }
+#endif
     RGY_ERR LoadNextFrameCL() {
+#if defined(__linux__)
+        if (m_enableAsyncPrefetch && m_workSurfs.bufCount() >= PREFETCH_DEPTH + 2) {
+            return LoadNextFrameCLPrefetch();
+        }
+#endif
         auto surfWork = getWorkSurf();
         if (surfWork == nullptr) {
             PrintMes(RGY_LOG_ERROR, _T("failed to get work surface for input.\n"));
