@@ -2665,6 +2665,7 @@ protected:
         std::chrono::steady_clock::time_point since{};
     };
     OutputWait m_drainWait;
+    OutputWait m_inputWait; // m_inputMutexで保護し、入力完了のたびに監視をリセットする
 
     // GPUリセット後にAMFが入力待ちを返し続ける場合がある。出力が進む限りは待機を続ける。
     bool outputTimedOut(OutputWait& wait, const TCHAR *operation) {
@@ -2849,6 +2850,21 @@ public:
         });
     }
 
+    // 通常のドレインでは呼び出し元に制御を返し、中断確認と出力回収を続ける。
+    RGY_ERR waitInputDrain(bool singleStep) {
+        std::unique_lock<std::mutex> lock(m_inputMutex);
+        while (!m_inputQueue.empty() || m_inputBusy) {
+            if (m_abortInput) return RGY_ERR_ABORTED;
+            if (m_inputStatus != RGY_ERR_NONE) return m_inputStatus.load();
+            if (outputTimedOut(m_inputWait, _T("input drain"))) return RGY_ERR_GPU_HANG;
+            lock.unlock();
+            WaitForSingleObject(m_inputSpace.get(), singleStep ? 1 : 1000);
+            if (singleStep) return RGY_ERR_MORE_SURFACE;
+            lock.lock();
+        }
+        return m_inputStatus.load();
+    }
+
     // 指定フレームが所属する --dynamic-rc ゾーンのインデックスを返す (-1 = 非該当 = 基本設定)。
     // 時刻指定は半開区間 [startTime, endTime)、フレーム番号指定は両端閉区間 [start, end]。
     // 走査は先勝ち (ソートなし、QSVEnc/NVEncと同じ)。
@@ -2887,23 +2903,9 @@ public:
     // 中止応答が遅れる点だけリスクとして維持する (設計書 §6-6)。
     RGY_ERR restartEncoder(const int targetDynamicRC, const int inputFrameId, const int64_t pts) {
         const int prevRC = m_appliedDynamicRC;
-        // 入力スレッドの排水待ち: 既存ドレイン経路と同じ条件 (キュー空 + 投入中なし)。
-        // 境界フレームより前のフレームが非同期投入されている可能性があるため、
-        // 全部旧エンコーダに投入し終わるまで待つ。
-        for (;;) {
-            bool inputPending = false;
-            {
-                std::lock_guard<std::mutex> lock(m_inputMutex);
-                if (m_inputStatus != RGY_ERR_NONE) {
-                    return m_inputStatus.load();
-                }
-                inputPending = !m_inputQueue.empty() || m_inputBusy;
-            }
-            if (!inputPending) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        // 境界より前の入力を旧エンコーダに投入し終えてから切り替える。
+        const auto inputErr = waitInputDrain(false);
+        if (inputErr != RGY_ERR_NONE) return inputErr;
         // 旧コンポーネントのドレイン (AMF_INPUT_FULLの間リトライ、既存ドレイン経路と同じ扱い)。
         // 出力スレッドは QueryOutput を AMF_EOF まで続け、全ビットストリームを m_outputQueue に
         // 積み、終了時に m_outputFinished=true を立てる (既存機構をそのまま使う)。
@@ -3047,6 +3049,7 @@ public:
                     std::lock_guard<std::mutex> lock(m_inputMutex);
                     if (status != RGY_ERR_NONE) m_inputStatus = status;
                     m_inputBusy = false;
+                    m_inputWait = {};
                 }
                 SetEvent(m_inputSpace.get());
                 if (status != RGY_ERR_NONE) break;
@@ -3127,16 +3130,8 @@ public:
         if (m_stopwatch) m_stopwatch->add(0, 0);
 
         if (drain) {
-            bool inputPending = false;
-            {
-                std::lock_guard<std::mutex> lock(m_inputMutex);
-                if (m_inputStatus != RGY_ERR_NONE) return m_inputStatus.load();
-                inputPending = !m_inputQueue.empty() || m_inputBusy;
-            }
-            if (inputPending) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                return RGY_ERR_MORE_SURFACE;
-            }
+            const auto inputErr = waitInputDrain(true);
+            if (inputErr != RGY_ERR_NONE) return inputErr;
             if (!m_drainSent) {
                 AMF_RESULT ar = AMF_OK;
                 try {
@@ -3187,8 +3182,9 @@ public:
             // 非対象入力は先行する非同期投入の完了まで待ち、メモリ種別をまたいでも順序を保つ。
             while (!m_abortInput && m_inputStatus == RGY_ERR_NONE && !m_outputFinished
                 && (asyncSubmit ? m_inputQueue.size() >= m_inputQueueDepth : (!m_inputQueue.empty() || m_inputBusy))) {
+                if (outputTimedOut(m_inputWait, _T("input queue"))) return RGY_ERR_GPU_HANG;
                 lock.unlock();
-                WaitForSingleObject(m_inputSpace.get(), INFINITE);
+                WaitForSingleObject(m_inputSpace.get(), 1000);
                 lock.lock();
             }
             if (m_abortInput) return RGY_ERR_ABORTED;
@@ -3197,6 +3193,7 @@ public:
                 const auto status = m_outputStatus.load();
                 return status == RGY_ERR_MORE_DATA ? RGY_ERR_UNDEFINED_BEHAVIOR : status;
             }
+            m_inputWait = {};
             if (asyncSubmit) m_inputQueue.push_back(std::move(frame));
         }
         if (!asyncSubmit) {
