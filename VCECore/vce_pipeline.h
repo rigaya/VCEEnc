@@ -420,6 +420,12 @@ public:
         m_clevents.clear();
         m_dependencyFrame.reset();
     }
+    // 完了イベントと依存フレームの所有権を別スレッド(AMF入力スレッド等)へ移譲する。
+    void takeDepend(std::vector<RGYOpenCLEvent>& events, std::unique_ptr<PipelineTaskOutput>& depFrame) {
+        events = std::move(m_clevents);
+        m_clevents.clear();
+        depFrame = std::move(m_dependencyFrame);
+    }
     virtual RGY_ERR isDependReady(bool& ready) const override {
         ready = true;
         for (const auto& event : m_clevents) {
@@ -671,6 +677,13 @@ public:
     }
     // mfx関連とそうでないtaskのやり取りでロックが必要
     bool requireSync(const PipelineTaskType nextTaskType) const {
+#if defined(__linux__)
+        // LinuxではOPENCL->AMFENCのHOSTサーフェス投入でDtoH完了待ちを入力スレッドへ移し、
+        // メインスレッドの次フレーム処理(デコード・フィルタ投入)と並列化する。
+        if (m_type == PipelineTaskType::OPENCL && nextTaskType == PipelineTaskType::AMFENC) {
+            return false;
+        }
+#endif
         return isAMFTask(m_type) != isAMFTask(nextTaskType);
     }
     int workSurfacesAllocPriority() const {
@@ -2267,7 +2280,12 @@ protected:
     std::atomic<RGY_ERR> m_inputStatus;
     std::mutex m_inputMutex;
     std::condition_variable m_inputCv;
-    std::deque<amf::AMFSurfacePtr> m_inputQueue;
+    struct PendingInputItem {
+        amf::AMFSurfacePtr surface;
+        std::vector<RGYOpenCLEvent> waitEvents;
+        std::unique_ptr<PipelineTaskOutput> depFrame;
+    };
+    std::deque<PendingInputItem> m_inputQueue;
     bool m_inputBusy;
     std::atomic<int64_t> m_submitTimeNs;
     bool m_submitTimeReported;
@@ -2595,21 +2613,29 @@ public:
         if (m_inputThread.joinable()) return;
         m_inputThread = std::thread([this]() {
             for (;;) {
-                amf::AMFSurfacePtr surface;
+                PendingInputItem item;
                 {
                     std::unique_lock<std::mutex> lock(m_inputMutex);
                     m_inputCv.wait(lock, [this]() { return m_abortInput || !m_inputQueue.empty(); });
                     if (m_abortInput) break;
-                    surface = std::move(m_inputQueue.front());
+                    item = std::move(m_inputQueue.front());
                     m_inputQueue.pop_front();
                     m_inputBusy = true;
                 }
                 m_inputCv.notify_all();
+                if (!item.waitEvents.empty()) {
+                    RGYOpenCLEvent::wait(item.waitEvents);
+                    item.waitEvents.clear();
+                }
+                if (item.depFrame) {
+                    item.depFrame->depend_clear();
+                    item.depFrame.reset();
+                }
                 const auto start = std::chrono::steady_clock::now();
-                const auto status = submitSurface(surface);
+                const auto status = submitSurface(item.surface);
                 m_submitTimeNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
                 // サーフェスの解放も完了してから、drainに入力処理の完了を伝える。
-                surface = nullptr;
+                item.surface = nullptr;
                 {
                     std::lock_guard<std::mutex> lock(m_inputMutex);
                     if (status != RGY_ERR_NONE) m_inputStatus = status;
@@ -2748,6 +2774,9 @@ public:
 
 #if defined(__linux__)
         if (pSurface->GetMemoryType() != amf::AMF_MEMORY_HOST) {
+            if (frame) {
+                frame->depend_clear();
+            }
             {
                 std::unique_lock<std::mutex> lock(m_inputMutex);
                 // 非HOSTサーフェスの非同期変換では終端出力に差が出るため、従来の同期投入を維持する。
@@ -2763,6 +2792,11 @@ public:
             if (m_stopwatch) m_stopwatch->add(0, 2);
             return status;
         }
+        PendingInputItem item;
+        item.surface = std::move(pSurface);
+        if (auto *surfOut = dynamic_cast<PipelineTaskOutputSurf *>(frame.get())) {
+            surfOut->takeDepend(item.waitEvents, item.depFrame);
+        }
         {
             std::unique_lock<std::mutex> lock(m_inputMutex);
             // キューは有界にし、停止・入力エラー・出力側の終了でも背圧待ちを解除する。
@@ -2776,7 +2810,7 @@ public:
                 const auto status = m_outputStatus.load();
                 return status == RGY_ERR_MORE_DATA ? RGY_ERR_UNDEFINED_BEHAVIOR : status;
             }
-            m_inputQueue.push_back(std::move(pSurface));
+            m_inputQueue.push_back(std::move(item));
         }
         m_inputCv.notify_all();
         if (m_stopwatch) m_stopwatch->add(0, 2);
@@ -3590,8 +3624,12 @@ public:
                     return err;
                 }
             }
-            if (workSurfaceType() == PipelineTaskSurfaceType::SYS) {
-                // VAエンコーダはイベントを待たずに確認するため、DtoHを明示的に投入する。
+            if (workSurfaceType() == PipelineTaskSurfaceType::SYS
+#if defined(__linux__)
+                || surfVppOutInfo.mem_type == RGY_MEM_TYPE_CPU
+#endif
+            ) {
+                // VAエンコーダおよびLinux AMF非同期入力スレッドがイベントを待てるよう、DtoHを明示的に投入する。
                 auto flushErr = m_cl->queue().flush();
                 if (flushErr != RGY_ERR_NONE) return flushErr;
             }
