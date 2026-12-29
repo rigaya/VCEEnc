@@ -374,6 +374,12 @@ static inline int rtgmc_search_prefilter_motion_guide_blend_stabilized_value(
 #elif RTGMC_SEARCH_PREFILTER_SCENE_SUBGROUP == 1
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
 #endif
+#ifndef RTGMC_SEARCH_PREFILTER_INTEL_SG16
+#define RTGMC_SEARCH_PREFILTER_INTEL_SG16 0
+#endif
+#if RTGMC_SEARCH_PREFILTER_INTEL_SG16 && (RTGMC_SEARCH_PREFILTER_SCENE_SUBGROUP != 2)
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#endif
 
 #if RTGMC_SEARCH_PREFILTER_PIXEL_MAX <= 255
 static inline uint rtgmc_search_prefilter_sad_u4_word(const uint a, const uint b) {
@@ -808,14 +814,84 @@ __kernel void kernel_rtgmc_search_prefilter_repair_temporal(
     rtgmc_search_prefilter_pixel_store(delta, planePitch, x, y, rtgmc_search_prefilter_makediff_value(ref, value));
 }
 
+#if RTGMC_SEARCH_PREFILTER_PIXEL_MAX <= 255
+static inline uint rtgmc_search_prefilter_temporal_tr2_u4(
+    const uint a0, const uint a1, const uint a2, const uint a3, const uint a4) {
+    // 8bit画素(0..255)では最大値16*255+4=4084でushortに収まり、>>4の結果も0..255のためclamp不要。
+    const ushort4 p0 = convert_ushort4(as_uchar4(a0));
+    const ushort4 p1 = convert_ushort4(as_uchar4(a1));
+    const ushort4 p2 = convert_ushort4(as_uchar4(a2));
+    const ushort4 p3 = convert_ushort4(as_uchar4(a3));
+    const ushort4 p4 = convert_ushort4(as_uchar4(a4));
+    const ushort4 val = (p0 + (ushort4)4 * (p1 + p3) + (ushort4)6 * p2 + p4 + (ushort4)4) >> (ushort4)4;
+    return as_uint(convert_uchar4(val));
+}
+
+static inline uint rtgmc_search_prefilter_temporal_tr1_u4(
+    const uint a1, const uint a2, const uint a3) {
+    const ushort4 p1 = convert_ushort4(as_uchar4(a1));
+    const ushort4 p2 = convert_ushort4(as_uchar4(a2));
+    const ushort4 p3 = convert_ushort4(as_uchar4(a3));
+    const ushort4 val = (p1 + (ushort4)2 * p2 + p3 + (ushort4)2) >> (ushort4)2;
+    return as_uint(convert_uchar4(val));
+}
+#endif
+
 // 無修復かつ中間ダンプ不要時(既定faster等)に、TC計算結果をdelta/FC中間コピーを経由せず直接dstへ書き出す。
-// 1 work-itemあたり横4画素を処理し、8bit整列時はuintロード/ストアでメモリ帯域を引き出す。
-__attribute__((reqd_work_group_size(32, 8, 1)))
+// 8bit時は1 work-itemあたり横16画素(uint4)をushort4演算で処理し、コアレス幅とSIMD効率を高める。
+__attribute__((reqd_work_group_size(16, 8, 1)))
 __kernel void kernel_rtgmc_search_prefilter_temporal_direct(
     __global const uchar *prev2, __global const uchar *prev, __global const uchar *cur,
     __global const uchar *next, __global const uchar *next2, const int srcPitch,
     __global uchar *dst, const int dstPitch,
     const int width, const int height, const int tr0, __global const uint *sceneFlags) {
+#if RTGMC_SEARCH_PREFILTER_PIXEL_MAX <= 255
+    const int x = (int)get_global_id(0) * 16;
+    const int y = (int)get_global_id(1);
+    if (x >= width || y >= height) {
+        return;
+    }
+    if (sceneFlags != 0 && tr0 >= 1) {
+        prev = sceneFlags[0] ? cur : prev;
+        next = sceneFlags[1] ? cur : next;
+        if (tr0 >= 2) {
+            prev2 = sceneFlags[2] ? cur : prev2;
+            next2 = sceneFlags[3] ? cur : next2;
+        }
+    }
+    if (sizeof(TypePixel) == 1 && x + 15 < width && ((srcPitch | dstPitch) & 15) == 0) {
+        const size_t sOff = (size_t)y * (size_t)srcPitch + (size_t)x;
+        const size_t dOff = (size_t)y * (size_t)dstPitch + (size_t)x;
+        const uint4 cRaw = *(const __global uint4 *)(cur + sOff);
+        uint4 outRaw = cRaw;
+        if (tr0 >= 2) {
+            const uint4 p0 = *(const __global uint4 *)(prev2 + sOff);
+            const uint4 p1 = *(const __global uint4 *)(prev + sOff);
+            const uint4 p3 = *(const __global uint4 *)(next + sOff);
+            const uint4 p4 = *(const __global uint4 *)(next2 + sOff);
+            outRaw = (uint4)(
+                rtgmc_search_prefilter_temporal_tr2_u4(p0.x, p1.x, cRaw.x, p3.x, p4.x),
+                rtgmc_search_prefilter_temporal_tr2_u4(p0.y, p1.y, cRaw.y, p3.y, p4.y),
+                rtgmc_search_prefilter_temporal_tr2_u4(p0.z, p1.z, cRaw.z, p3.z, p4.z),
+                rtgmc_search_prefilter_temporal_tr2_u4(p0.w, p1.w, cRaw.w, p3.w, p4.w));
+        } else if (tr0 >= 1) {
+            const uint4 p1 = *(const __global uint4 *)(prev + sOff);
+            const uint4 p3 = *(const __global uint4 *)(next + sOff);
+            outRaw = (uint4)(
+                rtgmc_search_prefilter_temporal_tr1_u4(p1.x, cRaw.x, p3.x),
+                rtgmc_search_prefilter_temporal_tr1_u4(p1.y, cRaw.y, p3.y),
+                rtgmc_search_prefilter_temporal_tr1_u4(p1.z, cRaw.z, p3.z),
+                rtgmc_search_prefilter_temporal_tr1_u4(p1.w, cRaw.w, p3.w));
+        }
+        *(__global uint4 *)(dst + dOff) = outRaw;
+        return;
+    }
+    for (int dx = 0; dx < 16 && x + dx < width; dx++) {
+        const int value = rtgmc_search_prefilter_temporal_candidate_value(
+            prev2, prev, cur, next, next2, srcPitch, width, height, x + dx, y, tr0);
+        rtgmc_search_prefilter_pixel_store(dst, dstPitch, x + dx, y, value);
+    }
+#else
     const int x = (int)get_global_id(0) * 4;
     const int y = (int)get_global_id(1);
     if (x >= width || y >= height) {
@@ -829,34 +905,12 @@ __kernel void kernel_rtgmc_search_prefilter_temporal_direct(
             next2 = sceneFlags[3] ? cur : next2;
         }
     }
-    if (sizeof(TypePixel) == 1 && x + 3 < width && ((srcPitch | dstPitch) & 3) == 0) {
-        const size_t sOff = (size_t)y * (size_t)srcPitch + (size_t)x;
-        const size_t dOff = (size_t)y * (size_t)dstPitch + (size_t)x;
-        const uint cRaw = *(const __global uint *)(cur + sOff);
-        uint outRaw = cRaw;
-        if (tr0 >= 2) {
-            const int4 p0 = convert_int4(as_uchar4(*(const __global uint *)(prev2 + sOff)));
-            const int4 p1 = convert_int4(as_uchar4(*(const __global uint *)(prev + sOff)));
-            const int4 p2 = convert_int4(as_uchar4(cRaw));
-            const int4 p3 = convert_int4(as_uchar4(*(const __global uint *)(next + sOff)));
-            const int4 p4 = convert_int4(as_uchar4(*(const __global uint *)(next2 + sOff)));
-            const int4 val = (p0 + 4 * p1 + 6 * p2 + 4 * p3 + p4 + 4) >> 4;
-            outRaw = as_uint(convert_uchar4(clamp(val, (int4)0, (int4)RTGMC_SEARCH_PREFILTER_PIXEL_MAX)));
-        } else if (tr0 >= 1) {
-            const int4 p1 = convert_int4(as_uchar4(*(const __global uint *)(prev + sOff)));
-            const int4 p2 = convert_int4(as_uchar4(cRaw));
-            const int4 p3 = convert_int4(as_uchar4(*(const __global uint *)(next + sOff)));
-            const int4 val = (p1 + 2 * p2 + p3 + 2) >> 2;
-            outRaw = as_uint(convert_uchar4(clamp(val, (int4)0, (int4)RTGMC_SEARCH_PREFILTER_PIXEL_MAX)));
-        }
-        *(__global uint *)(dst + dOff) = outRaw;
-        return;
-    }
     for (int dx = 0; dx < 4 && x + dx < width; dx++) {
         const int value = rtgmc_search_prefilter_temporal_candidate_value(
             prev2, prev, cur, next, next2, srcPitch, width, height, x + dx, y, tr0);
         rtgmc_search_prefilter_pixel_store(dst, dstPitch, x + dx, y, value);
     }
+#endif
 }
 
 static inline int rtgmc_search_prefilter_repair_stage_value(
@@ -1492,6 +1546,172 @@ __kernel void kernel_rtgmc_search_prefilter_refine2_tile_u8x4(
         g0 = g1; g1 = g2; g2 = g3; g3 = g4; g4 = g5; g5 = g6; g6 = g7; g7 = g8;
     }
 }
+
+#if RTGMC_SEARCH_PREFILTER_INTEL_SG16
+// SIMD16サブグループシャッフルを用いて4B整列ロード1回で隣接1Bを取得する水平[1,2,1]和。
+// 16スレッドx4B = 64B(キャッシュラインちょうど1本)の完全コアレスロードで非整列1B読込を両端のみへ削減する。
+static inline int4 rtgmc_search_prefilter_refine2_h121_4_sg16(
+    __global const uchar *row,
+    const int sx,
+    const int lx) {
+    const uint curU = *(const __global uint *)(row + sx);
+    const uint prevU = intel_sub_group_shuffle_up(0u, curU, 1u);
+    const uint nextU = intel_sub_group_shuffle_down(curU, 0u, 1u);
+    const int pL = (lx == 0) ? (int)row[sx - 1] : (int)(prevU >> 24);
+    const int pR = (lx == 15) ? (int)row[sx + 4] : (int)(nextU & 255u);
+    const uchar4 pC = as_uchar4(curU);
+    const int c0 = (int)pC.x;
+    const int c1 = (int)pC.y;
+    const int c2 = (int)pC.z;
+    const int c3 = (int)pC.w;
+    return (int4)(
+        pL + 2 * c0 + c1,
+        c0 + 2 * c1 + c2,
+        c1 + 2 * c2 + c3,
+        c2 + 2 * c3 + pR);
+}
+
+// Intel SIMD16向け 4画素並列 refine2_tile (出力56x24, work-group 16x8 = 128スレッド):
+// 1) Stage 1 (3x3平滑) と Stage 2 (水平9-tapガウス) をintel_sub_group_shuffle_up/downで直接連結し、
+//    smoothTile (3,072B SLM) とbarrier #1を完全廃止
+// 2) 出力高さを16->24行へ拡大しつつSLMを7,168B (<=8KB枠) に収め、Gen9 100% Occupancyを維持しながら
+//    上下8行haloの重複演算(-11%)とStage 3のSLMロード(-27%)を削減する
+__attribute__((reqd_work_group_size(16, 8, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void kernel_rtgmc_search_prefilter_refine2_tile_u8x4_sg16(
+    __global const uchar *motionGuide,
+    const int pitch,
+    __global uchar *dst,
+    const int width,
+    const int height,
+    const int fullRangeMode) {
+    __local float4 gaussHTile[32][14];
+
+    const int lx = (int)get_local_id(0);
+    const int ly = (int)get_local_id(1);
+    const int x0 = (int)get_group_id(0) * 56;
+    const int y0 = (int)get_group_id(1) * 24;
+
+    const int fastInterior = (x0 >= 5) && (x0 + 61 <= width)
+        && (y0 >= 5) && (y0 + 29 <= height) && ((pitch & 3) == 0);
+    const int tyBegin = ly * 4;
+    if (fastInterior) {
+        const int sx = x0 - 4 + lx * 4;
+        int4 h0 = rtgmc_search_prefilter_refine2_h121_4_sg16(motionGuide + (y0 - 4 + tyBegin - 1) * pitch, sx, lx);
+        int4 h1 = rtgmc_search_prefilter_refine2_h121_4_sg16(motionGuide + (y0 - 4 + tyBegin + 0) * pitch, sx, lx);
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int ty = tyBegin + k;
+            const int4 h2 = rtgmc_search_prefilter_refine2_h121_4_sg16(motionGuide + (y0 - 4 + ty + 1) * pitch, sx, lx);
+            const uint smU = as_uint(convert_uchar4((h0 + (h1 << 1) + h2 + (int4)8) >> (int4)4));
+            const uint smL = intel_sub_group_shuffle_up(0u, smU, 1u);
+            const uint smR = intel_sub_group_shuffle_down(smU, 0u, 1u);
+            if (lx >= 1 && lx <= 14) {
+                const float4 pL = convert_float4(as_uchar4(smL));
+                const float4 pC = convert_float4(as_uchar4(smU));
+                const float4 pR = convert_float4(as_uchar4(smR));
+                const float4 val =
+                    (float4)(pL.x, pL.y, pL.z, pL.w) * RTGMC_SEARCH_REFINE2_GAUSS_W4 +
+                    (float4)(pL.y, pL.z, pL.w, pC.x) * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+                    (float4)(pL.z, pL.w, pC.x, pC.y) * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+                    (float4)(pL.w, pC.x, pC.y, pC.z) * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+                    (float4)(pC.x, pC.y, pC.z, pC.w) * RTGMC_SEARCH_REFINE2_GAUSS_W0 +
+                    (float4)(pC.y, pC.z, pC.w, pR.x) * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+                    (float4)(pC.z, pC.w, pR.x, pR.y) * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+                    (float4)(pC.w, pR.x, pR.y, pR.z) * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+                    (float4)(pR.x, pR.y, pR.z, pR.w) * RTGMC_SEARCH_REFINE2_GAUSS_W4;
+                gaussHTile[ty][lx - 1] = val;
+            }
+            h0 = h1;
+            h1 = h2;
+        }
+    } else {
+        const int sxBase = x0 - 4 + lx * 4;
+        __attribute__((opencl_unroll_hint(1)))
+        for (int k = 0; k < 4; k++) {
+            const int ty = tyBegin + k;
+            const int sy = clamp(y0 - 4 + ty, 0, height - 1);
+            const uchar4 sm = (uchar4)(
+                (uchar)rtgmc_search_prefilter_search_smoothed3x3_value(motionGuide, pitch, width, height, clamp(sxBase + 0, 0, width - 1), sy),
+                (uchar)rtgmc_search_prefilter_search_smoothed3x3_value(motionGuide, pitch, width, height, clamp(sxBase + 1, 0, width - 1), sy),
+                (uchar)rtgmc_search_prefilter_search_smoothed3x3_value(motionGuide, pitch, width, height, clamp(sxBase + 2, 0, width - 1), sy),
+                (uchar)rtgmc_search_prefilter_search_smoothed3x3_value(motionGuide, pitch, width, height, clamp(sxBase + 3, 0, width - 1), sy));
+            const uint smU = as_uint(sm);
+            const uint smL = intel_sub_group_shuffle_up(0u, smU, 1u);
+            const uint smR = intel_sub_group_shuffle_down(smU, 0u, 1u);
+            if (lx >= 1 && lx <= 14) {
+                const float4 pL = convert_float4(as_uchar4(smL));
+                const float4 pC = convert_float4(as_uchar4(smU));
+                const float4 pR = convert_float4(as_uchar4(smR));
+                const float4 val =
+                    (float4)(pL.x, pL.y, pL.z, pL.w) * RTGMC_SEARCH_REFINE2_GAUSS_W4 +
+                    (float4)(pL.y, pL.z, pL.w, pC.x) * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+                    (float4)(pL.z, pL.w, pC.x, pC.y) * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+                    (float4)(pL.w, pC.x, pC.y, pC.z) * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+                    (float4)(pC.x, pC.y, pC.z, pC.w) * RTGMC_SEARCH_REFINE2_GAUSS_W0 +
+                    (float4)(pC.y, pC.z, pC.w, pR.x) * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+                    (float4)(pC.z, pC.w, pR.x, pR.y) * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+                    (float4)(pC.w, pR.x, pR.y, pR.z) * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+                    (float4)(pR.x, pR.y, pR.z, pR.w) * RTGMC_SEARCH_REFINE2_GAUSS_W4;
+                gaussHTile[ty][lx - 1] = val;
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lx >= 14) {
+        return;
+    }
+    const int x = x0 + lx * 4;
+    if (x >= width) {
+        return;
+    }
+    const int iyBase = ly * 3;
+    float4 g0 = gaussHTile[iyBase + 0][lx];
+    float4 g1 = gaussHTile[iyBase + 1][lx];
+    float4 g2 = gaussHTile[iyBase + 2][lx];
+    float4 g3 = gaussHTile[iyBase + 3][lx];
+    float4 g4 = gaussHTile[iyBase + 4][lx];
+    float4 g5 = gaussHTile[iyBase + 5][lx];
+    float4 g6 = gaussHTile[iyBase + 6][lx];
+    float4 g7 = gaussHTile[iyBase + 7][lx];
+    const int aligned4 = (x + 3 < width) && ((pitch & 3) == 0);
+    #pragma unroll
+    for (int k = 0; k < 3; k++) {
+        const int iy = iyBase + k;
+        const int y = y0 + iy;
+        const float4 g8 = gaussHTile[iy + 8][lx];
+        if (y < height) {
+            const float4 blur =
+                g0 * RTGMC_SEARCH_REFINE2_GAUSS_W4 +
+                g1 * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+                g2 * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+                g3 * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+                g4 * RTGMC_SEARCH_REFINE2_GAUSS_W0 +
+                g5 * RTGMC_SEARCH_REFINE2_GAUSS_W1 +
+                g6 * RTGMC_SEARCH_REFINE2_GAUSS_W2 +
+                g7 * RTGMC_SEARCH_REFINE2_GAUSS_W3 +
+                g8 * RTGMC_SEARCH_REFINE2_GAUSS_W4;
+            const int4 sg = convert_int4(clamp(blur, (float4)0.0f, (float4)255.0f) + (float4)0.5f);
+            if (aligned4) {
+                const int4 mg = convert_int4(as_uchar4(*(const __global uint *)(motionGuide + y * pitch + x)));
+                const int4 blended = clamp(convert_int4_rte(mix(convert_float4(sg), convert_float4(mg), (float4)0.10f)), (int4)0, (int4)255);
+                const int4 out = rtgmc_search_prefilter_to_full_range4(blended, fullRangeMode);
+                *((__global uint *)(dst + y * pitch + x)) = as_uint(convert_uchar4(out));
+            } else {
+                const int sgArr[4] = { sg.x, sg.y, sg.z, sg.w };
+                for (int c = 0; c < 4 && x + c < width; c++) {
+                    const int mg = (int)motionGuide[y * pitch + x + c];
+                    const int v = rtgmc_search_prefilter_to_full_range(
+                        rtgmc_search_prefilter_motion_guide_blend_value(sgArr[c], mg), fullRangeMode);
+                    dst[y * pitch + x + c] = (uchar)clamp(v, 0, 255);
+                }
+            }
+        }
+        g0 = g1; g1 = g2; g2 = g3; g3 = g4; g4 = g5; g5 = g6; g6 = g7; g7 = g8;
+    }
+}
+#endif
 #endif
 
 __attribute__((reqd_work_group_size(rtgmc_search_prefilter_block_x, rtgmc_search_prefilter_block_y, 1)))

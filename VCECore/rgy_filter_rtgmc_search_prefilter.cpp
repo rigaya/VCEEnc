@@ -138,6 +138,7 @@ RGYFilterRtgmcSearchPrefilter::RGYFilterRtgmcSearchPrefilter(shared_ptr<RGYOpenC
     m_searchLumaPool(std::make_shared<SharedFramePool>(context)),
     m_prefilter(),
     m_buildOptions(),
+    m_refine2IntelSg16(false),
     m_searchLumaDump(),
     m_searchLumaDumpPath(),
     m_searchLumaDumpStage("final"),
@@ -301,9 +302,19 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::buildKernel(const std::shared_ptr<RGYFilt
     } else if (support == RGYOpenCLSubGroupSupport::STD20KHR || support == RGYOpenCLSubGroupSupport::STD22) {
         subgroupOptions += " -cl-std=CL2.0 -D RTGMC_SEARCH_PREFILTER_SCENE_SUBGROUP=1";
     }
-    m_prefilter.set(m_cl->threadPool()->enqueue([cl = m_cl, baseOptions = m_buildOptions, subgroupOptions]() {
+    const auto dev = RGYOpenCLDevice(m_cl->queue().devid());
+    const bool hasIntelSubgroups = (support == RGYOpenCLSubGroupSupport::INTEL_EXT)
+        || dev.checkExtension("cl_intel_subgroups");
+    const bool hasIntelReqdSg = dev.checkExtension("cl_intel_required_subgroup_size");
+    m_refine2IntelSg16 = (bitdepth <= 8) && hasIntelSubgroups && hasIntelReqdSg;
+    if (m_refine2IntelSg16) {
+        subgroupOptions += " -D RTGMC_SEARCH_PREFILTER_INTEL_SG16=1";
+    }
+    m_prefilter.set(m_cl->threadPool()->enqueue([cl = m_cl, baseOptions = m_buildOptions, subgroupOptions, &useSg16 = m_refine2IntelSg16]() {
         auto program = cl->buildResource(_T("RGY_FILTER_RTGMC_SEARCH_PREFILTER_CL"), _T("EXE_DATA"), subgroupOptions);
         if (!program && subgroupOptions != baseOptions) {
+            // 通常版にはSG16カーネルがない。結果はm_prefilter.get()後に参照し、再初期化・破棄時はclose()で完了を待つ。
+            useSg16 = false;
             program = cl->buildResource(_T("RGY_FILTER_RTGMC_SEARCH_PREFILTER_CL"), _T("EXE_DATA"), baseOptions);
         }
         return program;
@@ -379,8 +390,9 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitFieldStableSearch(const int planeInde
         && ((prm.repairProfile.restoreFlags & RGY_RTGMC_REPAIR_RESTORE_ENABLED) == 0);
     if (!needRepairIntermediates && repairDisabled && !m_searchLumaDumpEnabled) {
         // 無修復時はdelta/FCの中間バッファと2回のコピー(repair_apply/copy_from_plane)を省略し直接dstへ出力する。
+        const int pixPerItem = (RGY_CSP_BIT_DEPTH[cur.csp] <= 8) ? 16 : 4;
         return m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_temporal_direct").config(
-            queue, RGYWorkSize(32, 8), RGYWorkSize(divCeil(cur.width, 4), cur.height), waitEvents, event).launch(
+            queue, RGYWorkSize(16, 8), RGYWorkSize(divCeil(cur.width, pixPerItem), cur.height), waitEvents, event).launch(
                 (cl_mem)prev2.ptr[0], (cl_mem)prev.ptr[0], (cl_mem)cur.ptr[0],
                 (cl_mem)next.ptr[0], (cl_mem)next2.ptr[0], cur.pitch[0],
                 (cl_mem)dst.ptr[0], dst.pitch[0], cur.width, cur.height, prm.tr0, sceneFlags);
@@ -878,6 +890,22 @@ std::shared_ptr<RGYCLFrame> RGYFilterRtgmcSearchPrefilter::resolveCacheFrameShar
 RGY_ERR RGYFilterRtgmcSearchPrefilter::pushCacheFrame(const RGYFrameInfo *pInputFrame, RGYOpenCLQueue &queue,
     const std::vector<RGYOpenCLEvent> &wait_events, RGYOpenCLEvent *event) {
     auto &cacheFrame = m_cacheFrames[cacheIndex(m_inputCount)];
+    // 上流(rtgmc-bob等)が共有プール所有フレームをFrameRefで渡してきた場合、コピーせずそのまま保持する。
+    auto attachedFrame = rtgmcGetAttachedFrameRef(pInputFrame);
+    if (attachedFrame && attachedFrame->frame.ptr[0] == pInputFrame->ptr[0]
+        && !cmpFrameInfoCspResolution(&attachedFrame->frame, pInputFrame)) {
+        cacheFrame = attachedFrame;
+        auto pCacheFrame = &cacheFrame->frame;
+        copyFrameProp(pCacheFrame, pInputFrame);
+        // 自己循環参照を防ぐためFrameRef自身をdataListから外す。
+        pCacheFrame->dataList.erase(std::remove_if(pCacheFrame->dataList.begin(), pCacheFrame->dataList.end(), [](const std::shared_ptr<RGYFrameData> &data) {
+            return std::dynamic_pointer_cast<RGYFrameDataRtgmcFrameRef>(data) != nullptr;
+        }), pCacheFrame->dataList.end());
+        if (event) {
+            *event = wait_events.empty() ? RGYOpenCLEvent() : wait_events.back();
+        }
+        return RGY_ERR_NONE;
+    }
     if (!cacheFrame || cmpFrameInfoCspResolution(&cacheFrame->frame, pInputFrame) || cacheFrame.use_count() > 1) {
         cacheFrame = m_cacheFramePool ? m_cacheFramePool->get(*pInputFrame) : nullptr;
         if (!cacheFrame) {
@@ -1465,6 +1493,24 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::emitPrefilteredFrame(PendingSearchPrefilt
                 return sts;
             }
             if (RGY_CSP_BIT_DEPTH[planeDstSrc.csp] <= 8) {
+                if (m_refine2IntelSg16) {
+                    sts = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_refine2_tile_u8x4_sg16").config(
+                        queue,
+                        RGYWorkSize(16, 8),
+                        RGYWorkSize((size_t)divCeil(planeDstSrc.width, 56) * 16, (size_t)divCeil(planeDstSrc.height, 24) * 8),
+                        { motionGuideEvent },
+                        planeEvent).launch(
+                            (cl_mem)planeMotionGuide.ptr[0], planeMotionGuide.pitch[0],
+                            (cl_mem)planeDstSrc.ptr[0],
+                            planeDstSrc.width, planeDstSrc.height,
+                            fullRangeMode);
+                    if (sts != RGY_ERR_NONE) {
+                        AddMessage(RGY_LOG_ERROR, _T("error at %s plane %d: %s.\n"),
+                            _T("kernel_rtgmc_search_prefilter_refine2_tile_u8x4_sg16"), planeIndex, get_err_mes(sts));
+                        return sts;
+                    }
+                    return RGY_ERR_NONE;
+                }
                 sts = m_prefilter.get()->kernel("kernel_rtgmc_search_prefilter_refine2_tile_u8x4").config(
                     queue,
                     RGYWorkSize(32, 8),
@@ -2028,7 +2074,11 @@ RGY_ERR RGYFilterRtgmcSearchPrefilter::run_filter(const RGYFrameInfo *pInputFram
         }
 
         const int currentFrame = m_inputCount - outputDelay() - 1;
-        err = submitPendingSearchPrefilterFrame(currentFrame, queue, { cacheCopyEvent });
+        std::vector<RGYOpenCLEvent> submitWait;
+        if (cacheCopyEvent() != nullptr) {
+            submitWait.push_back(cacheCopyEvent);
+        }
+        err = submitPendingSearchPrefilterFrame(currentFrame, queue, submitWait);
         if (err != RGY_ERR_NONE) {
             return err;
         }

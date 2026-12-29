@@ -656,7 +656,10 @@ RGY_ERR RGYFilterKfm::KfmRtgmcLane::ensureRange(int n60begin, int n60end, RGYOpe
                 return RGY_ERR_MORE_DATA;
             }
         }
-        auto sts = feed(&source->frame->frame, queue, waitEvents);
+        // source->frameの所有権参照を一時RGYFrameInfoへ添付し、rtgmc.source_cacheのフレームコピーを省略する。
+        RGYFrameInfo srcInfo = source->frame->frame;
+        srcInfo.dataList.push_back(std::make_shared<RGYFrameDataRtgmcFrameRef>(source->frame));
+        auto sts = feed(&srcInfo, queue, waitEvents);
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
@@ -926,6 +929,15 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
         bitDepth > 8 ? "ushort" : "uchar",
         bitDepth);
     const auto subgroupSupport = m_cl->platform()->checkSubGroupSupport(m_cl->queue().devid());
+    const auto dev = RGYOpenCLDevice(m_cl->queue().devid());
+    const auto devInfo = dev.info();
+    const bool hasIntelSubgroups = (subgroupSupport == RGYOpenCLSubGroupSupport::INTEL_EXT)
+        || dev.checkExtension("cl_intel_subgroups");
+    const bool hasIntelReqdSg = dev.checkExtension("cl_intel_required_subgroup_size");
+    // Gen9/Gen11等の128GRF世代ではSLM 4KBと3回barrierの負荷が大きいためSIMD16+2ブロック融合版が
+    // 約19%高速化するが、Xe以降の256GRF世代(Arc A310等)ではUVのWG並列度低下で逆効果になるため世代で使い分ける。
+    const bool isIntelGen11OrOlder = (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12);
+    m_analyzeIntelSg16 = (bitDepth == 8) && hasIntelSubgroups && hasIntelReqdSg && isIntelGen11OrOlder;
     for (size_t i = 0; i < KFM_RESOURCE_NAMES.size(); ++i) {
         auto programOptions = options;
         if (i == KFM_PROG_UCF) {
@@ -936,6 +948,8 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
                 || subgroupSupport == RGYOpenCLSubGroupSupport::STD22) {
                 programOptions += " -cl-std=CL2.0 -D KFM_UCF_SUBGROUP=1";
             }
+        } else if (i == KFM_PROG_ANALYZE && m_analyzeIntelSg16) {
+            programOptions += " -D KFM_ANALYZE_SUBGROUP=2";
         }
         if (i == KFM_PROG_UCF && programOptions != options) {
             m_programs[i].set(m_cl->threadPool()->enqueue([
@@ -1077,33 +1091,30 @@ void RGYFilterKfm::retireKfmSourceSlot(std::shared_ptr<KfmSourceSlot>&& slot, RG
     if (!slot) {
         return;
     }
-    slot->sourceFrame->frame.dataList.clear();
-    slot->paddedFrame->frame.dataList.clear();
     slot->readyEvent.reset();
-    // in-order queue上では、retire前に投入された全readerは次回このスロットへ書き込む前に完了が保証される。
-    if (queue.get() == m_cl->queue().get() && queue.isInOrder()) {
-        m_kfmSourceSlotFree.emplace_back(std::move(slot));
-        return;
-    }
-    if (queue.getmarker(slot->readyEvent) != RGY_ERR_NONE) {
-        slot->readyEvent.reset();
-        if (queue.finish() == RGY_ERR_NONE) {
-            m_kfmSourceSlotFree.emplace_back(std::move(slot));
+    // 同一のインオーダーキューでは投入済みの読み込みを待つマーカーを省略できる。
+    // RTGMCが後から読み込む可能性は残るため、どの経路でも参照の解放を確認してから再利用する。
+    if (queue.get() != m_cl->queue().get() || !queue.isInOrder()) {
+        if (queue.getmarker(slot->readyEvent) != RGY_ERR_NONE) {
+            slot->readyEvent.reset();
+            if (queue.finish() != RGY_ERR_NONE) {
+                return;
+            }
         }
-    } else {
-        m_kfmSourceSlotRetired.emplace_back(std::move(slot));
     }
+    m_kfmSourceSlotRetired.emplace_back(std::move(slot));
 }
 
 void RGYFilterKfm::collectRetiredKfmSourceSlots() {
     for (auto it = m_kfmSourceSlotRetired.begin(); it != m_kfmSourceSlotRetired.end();) {
         auto& slot = *it;
         bool complete = false;
-        if (!slot || (slot->readyEvent.isComplete(complete) == RGY_ERR_NONE && complete)) {
-            if (slot) {
-                slot->readyEvent.reset();
-                m_kfmSourceSlotFree.emplace_back(std::move(slot));
-            }
+        // KfmCachedSourceを破棄し、ゼロコピー参照もなくなった時点でメタデータを解放する。
+        if (slot->sourceFrame.use_count() == 1 && slot->readyEvent.isComplete(complete) == RGY_ERR_NONE && complete) {
+            slot->sourceFrame->frame.dataList.clear();
+            slot->paddedFrame->frame.dataList.clear();
+            slot->readyEvent.reset();
+            m_kfmSourceSlotFree.emplace_back(std::move(slot));
             it = m_kfmSourceSlotRetired.erase(it);
         } else {
             ++it;
@@ -3234,11 +3245,13 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
     const int localX = 32;
     const int localY = 8;
     const int planes = RGY_CSP_PLANES[noise0.frame->frame.csp];
+    const bool pairRows = RGY_CSP_BIT_DEPTH[noise0.frame->frame.csp] <= 8;
     int partialCount = 0;
     for (int i = 0; i < planes; i++) {
         const auto n = getPlane(&noise0.frame->frame, (RGY_PLANE)i);
         const auto d = getPlane(&source0.paddedFrame->frame, (RGY_PLANE)i);
-        partialCount += divCeil(divCeil(std::max(n.width, d.width) >> 2, 4), localX) * divCeil(d.height, localY);
+        const int workH = pairRows ? divCeil(d.height, 2) : d.height;
+        partialCount += divCeil(divCeil(std::max(n.width, d.width) >> 2, 4), localX) * divCeil(workH, localY);
     }
     if (partialCount <= 0) {
         return RGY_ERR_INVALID_PARAM;
@@ -3304,10 +3317,11 @@ RGY_ERR RGYFilterKfm::submitUcfNoiseResultFused(const KfmCachedUcfNoise& noise0,
         if (width4 <= 0 || workHeight <= 0) {
             continue;
         }
-        const int count = divCeil(divCeil(width4, 4), localX) * divCeil(workHeight, localY);
+        const int dispatchH = pairRows ? divCeil(workHeight, 2) : workHeight;
+        const int count = divCeil(divCeil(width4, 4), localX) * divCeil(dispatchH, localY);
         RGYOpenCLEvent event;
         auto sts = m_programs[KFM_PROG_UCF].get()->kernel("kernel_kfm_ucf_analyze_partial")
-            .config(queue, RGYWorkSize(localX, localY), RGYWorkSize(divCeil(width4, 4), workHeight), waits, &event)
+            .config(queue, RGYWorkSize(localX, localY), RGYWorkSize(divCeil(width4, 4), dispatchH), waits, &event)
             .launch(m_ucfNoisePartialBuf->mem(), offset,
                 (cl_mem)n0.ptr[0], (cl_mem)n1.ptr[0], (cl_mem)n2.ptr[0], n0.pitch[0], noiseWidth4, n0.height,
                 (cl_mem)d0.ptr[0], (cl_mem)d1.ptr[0], d0.pitch[0], diffWidth4, height, vpad);
@@ -4873,10 +4887,17 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
             const int threshShima = chroma ? KFM_THRESH_SHIMA_C : KFM_THRESH_SHIMA_Y;
             const int cleanThresh = chroma ? KFM_CLEAN_THRESH_C : KFM_CLEAN_THRESH_Y;
             RGYOpenCLEvent countEvent;
-            RGYWorkSize countLocal(32, 8);
-            RGYWorkSize countGlobal(useFusedFMCount ? (divCeil(gridWidth - 1, 31) * 32) : (gridWidth - 1), gridHeight - 1);
+            const bool useAnalyzeSg16 = useFusedFMCount && m_analyzeIntelSg16
+                && RGY_CSP_BIT_DEPTH[prevSrc0.csp] == 8
+                && pixelStep == 1 && pixelOffset == 0
+                && (curSrc0.pitch[0] & 3) == 0;
+            RGYWorkSize countLocal = useAnalyzeSg16 ? RGYWorkSize(16, 8) : RGYWorkSize(32, 8);
+            RGYWorkSize countGlobal = useAnalyzeSg16
+                ? RGYWorkSize(divCeil(gridWidth - 1, 15) * 16, divCeil(gridHeight - 1, 2))
+                : RGYWorkSize(useFusedFMCount ? (divCeil(gridWidth - 1, 31) * 32) : (gridWidth - 1), gridHeight - 1);
             if (useFusedFMCount) {
-                sts = m_programs[KFM_PROG_ANALYZE].get()->kernel("kernel_kfm_analyze_count_cmflags_clean").config(queue, countLocal, countGlobal, { prevCountEvent }, &countEvent).launch(
+                const char *countKernel = useAnalyzeSg16 ? "kernel_kfm_analyze_count_cmflags_clean_sg16" : "kernel_kfm_analyze_count_cmflags_clean";
+                sts = m_programs[KFM_PROG_ANALYZE].get()->kernel(countKernel).config(queue, countLocal, countGlobal, { prevCountEvent }, &countEvent).launch(
                     (cl_mem)pending.countBuf->mem(),
                     dstOffset,
                     (cl_mem)prevSrc0.ptr[0],

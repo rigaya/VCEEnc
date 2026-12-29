@@ -289,12 +289,17 @@ RGY_ERR RGYFilterRtgmcRetouch::buildKernels(const std::shared_ptr<RGYFilterParam
     const int bitdepth = RGY_CSP_BIT_DEPTH[prm->frameOut.csp];
     const int pixelMax = (bitdepth >= 16) ? std::numeric_limits<uint16_t>::max() : ((1 << bitdepth) - 1);
     const int rangeHalf = 1 << (bitdepth - 1);
+    const auto dev = RGYOpenCLDevice(m_cl->queue().devid());
+    const bool useIntelSg16 = (bitdepth <= 8)
+        && dev.checkExtension("cl_intel_subgroups")
+        && dev.checkExtension("cl_intel_required_subgroup_size");
     m_buildOptions = strsprintf(
-        "-D Type=%s -D bit_depth=%d -D max_val=%d -D range_half=%d",
+        "-D Type=%s -D bit_depth=%d -D max_val=%d -D range_half=%d%s",
         bitdepth > 8 ? "ushort" : "uchar",
         bitdepth,
         pixelMax,
-        rangeHalf);
+        rangeHalf,
+        useIntelSg16 ? " -D RTGMC_RETOUCH_INTEL_SG16=1" : "");
     m_retouch.set(m_cl->buildResourceAsync(_T("RGY_FILTER_RTGMC_RETOUCH_CL"), _T("EXE_DATA"), m_buildOptions.c_str()));
     return RGY_ERR_NONE;
 }
@@ -1194,6 +1199,75 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
             continue;
         }
 
+        // 8bit Yプレーンが [DetailBoost(smode=2), TemporalOvershootGuard(slmode=2/4, inline_comp)] のみの場合は
+        // 2ステージを1カーネルへ融合し、中間フレーム(1.55MB)の書出し・読戻しと起動オーバーヘッドを全廃する。
+        if (iplane == 0 && !disableFusion && !m_lumaDumpEnabled && rtgmcRetouchDetailBoostTileEnabled()
+            && RGY_CSP_BIT_DEPTH[pOutputFrame->csp] <= 8
+            && prm.rtgmc_retouch.smode == 2
+            && hasTemporalLimitFrames && m_temporalLimitFrames.useInlineComp
+            && (prm.rtgmc_retouch.slmode == 2 || prm.rtgmc_retouch.slmode == 4)
+            && plan.nodes.size() == 2
+            && plan.nodes[0].kind == RtgmcRetouchNodeKind::DetailBoost
+            && plan.nodes[1].kind == RtgmcRetouchNodeKind::TemporalOvershootGuard) {
+            const auto dstPlane = getPlane(pOutputFrame, RGY_PLANE_Y);
+            const auto srcPlane = getPlane(pInputFrame, RGY_PLANE_Y);
+            const auto refPlane = getPlane(refFrame, RGY_PLANE_Y);
+            const auto &compParams = m_temporalLimitFrames.inlineCompParams[0];
+            if (compParams.blockSize == 32 && compParams.overlap == 16 && compParams.step == 16
+                && compParams.planeScaleX == 1 && compParams.planeScaleY == 1 && compParams.pel <= 1
+                && (((dstPlane.pitch[0] | srcPlane.pitch[0] | refPlane.pitch[0] | compParams.cur_pitch) & 3) == 0)) {
+                const bool hasReqdSg = RGYOpenCLDevice(m_cl->queue().devid()).checkExtension("cl_intel_required_subgroup_size");
+                const auto specOptions = strsprintf(" -D RTGMC_COMP_BLOCK_SIZE=%d -D RTGMC_COMP_OVERLAP=%d -D RTGMC_COMP_STEP=%d"
+                    " -D RTGMC_COMP_PLANE_SCALE_X=%d -D RTGMC_COMP_PLANE_SCALE_Y=%d -D RTGMC_COMP_REFS=%d -D RTGMC_COMP_PEL=%d%s",
+                    compParams.blockSize, compParams.overlap, compParams.step,
+                    compParams.planeScaleX, compParams.planeScaleY, compParams.refs, compParams.pel,
+                    hasReqdSg ? " -D RTGMC_RETOUCH_REQD_SG16=1" : "");
+                auto specProgram = m_retouchInlineCompPrograms.find(specOptions);
+                if (specProgram == m_retouchInlineCompPrograms.end()) {
+                    auto program = m_cl->buildResource(_T("RGY_FILTER_RTGMC_RETOUCH_CL"), _T("EXE_DATA"), m_buildOptions + specOptions);
+                    if (!program) {
+                        AddMessage(RGY_LOG_DEBUG, _T("failed to build specialized kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4.\n"));
+                    }
+                    specProgram = m_retouchInlineCompPrograms.emplace(specOptions, std::move(program)).first;
+                }
+                if (specProgram->second) {
+                    RGYWorkSize local(4, 16);
+                    RGYWorkSize global((size_t)divCeil(dstPlane.width, 16) * 4, (size_t)divCeil(dstPlane.height, 64) * 16);
+                    auto err = specProgram->second->kernel("kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4")
+                        .config(queue, local, global, waitHere, (iplane == planes - 1) ? event : nullptr).launch(
+                            (cl_mem)dstPlane.ptr[0], dstPlane.pitch[0],
+                            (cl_mem)srcPlane.ptr[0], srcPlane.pitch[0],
+                            (cl_mem)refPlane.ptr[0], refPlane.pitch[0],
+                            (cl_mem)compParams.cur, compParams.cur_pitch,
+                            (cl_mem)compParams.refBack,
+                            (cl_mem)compParams.refForw,
+                            compParams.refDirBack,
+                            compParams.refDirForw,
+                            (cl_mem)compParams.mv,
+                            (cl_mem)compParams.sad,
+                            compParams.blocksX,
+                            compParams.blocksY,
+                            compParams.coveredWidth,
+                            compParams.coveredHeight,
+                            compParams.thsad,
+                            compParams.disableMask,
+                            (cl_mem)compParams.windowRamp,
+                            compParams.width,
+                            compParams.height,
+                            dstPlane.width, dstPlane.height,
+                            prm.rtgmc_retouch.precise ? 1 : 0,
+                            detailGain,
+                            scaledSovs);
+                    if (err != RGY_ERR_NONE) {
+                        AddMessage(RGY_LOG_ERROR, _T("error at kernel_rtgmc_retouch_detail_boost_limit_inline_comp_u8x4: %s.\n"),
+                            get_err_mes(err));
+                        return err;
+                    }
+                    continue;
+                }
+            }
+        }
+
         // 8bit色差U/Vが [DetailBoost(smode=2), TemporalOvershootGuard(slmode=2/4, non-inline)] のみの場合は
         // U/V 2プレーン×2ステージの4起動を1カーネルへ融合し、中間フレーム読み書きと起動オーバーヘッドを全廃する。
         const bool useInlineCompForChroma = m_temporalLimitFrames.useInlineComp && m_temporalLimitFrames.inlineCompChroma;
@@ -1221,16 +1295,20 @@ RGY_ERR RGYFilterRtgmcRetouch::processFrame(RGYFrameInfo *pOutputFrame, const RG
             if (dstU.width == dstV.width && dstU.height == dstV.height
                 && dstU.ptr[0] && dstV.ptr[0] && srcU.ptr[0] && srcV.ptr[0]
                 && refU.ptr[0] && refV.ptr[0] && mbU.ptr[0] && mbV.ptr[0] && mfU.ptr[0] && mfV.ptr[0]) {
-                static constexpr int TILE_U8X4_W = 120;
-                static constexpr int TILE_U8X4_H = 16;
-                static constexpr int TILE_U8X4_LOCAL_X = 32;
-                static constexpr int TILE_U8X4_LOCAL_Y = 4;
-                const int tilesY = divCeil(dstU.height, TILE_U8X4_H);
-                const RGYWorkSize tileLocal(TILE_U8X4_LOCAL_X, TILE_U8X4_LOCAL_Y);
+                const bool useSg16 = (m_buildOptions.find("RTGMC_RETOUCH_INTEL_SG16=1") != std::string::npos);
+                const int tileW = useSg16 ? 56 : 120;
+                const int tileH = useSg16 ? 32 : 16;
+                const int localX = useSg16 ? 16 : 32;
+                const int localY = useSg16 ? 8 : 4;
+                const char *uvKernelName = useSg16
+                    ? "kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4_sg16"
+                    : "kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4";
+                const int tilesY = divCeil(dstU.height, tileH);
+                const RGYWorkSize tileLocal(localX, localY);
                 const RGYWorkSize tileGlobal(
-                    (size_t)divCeil(dstU.width, TILE_U8X4_W) * TILE_U8X4_LOCAL_X,
-                    (size_t)tilesY * 2 * TILE_U8X4_LOCAL_Y);
-                auto err = m_retouch.get()->kernel("kernel_rtgmc_retouch_detail_boost_limit_temporal_uv_u8x4")
+                    (size_t)divCeil(dstU.width, tileW) * localX,
+                    (size_t)tilesY * 2 * localY);
+                auto err = m_retouch.get()->kernel(uvKernelName)
                     .config(queue, tileLocal, tileGlobal, waitHere, event).launch(
                         (cl_mem)dstU.ptr[0], dstU.pitch[0],
                         (cl_mem)dstV.ptr[0], dstV.pitch[0],
