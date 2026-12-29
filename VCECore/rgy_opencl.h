@@ -53,7 +53,6 @@
 
 #include "rgy_osdep.h"
 #include <atomic>
-#include "rgy_event.h"
 #include <mutex>
 #ifndef CL_TARGET_OPENCL_VERSION
 #define CL_TARGET_OPENCL_VERSION 210
@@ -221,7 +220,6 @@ CL_EXTERN cl_program(CL_API_CALL* f_clCreateProgramWithSource) (cl_context conte
 CL_EXTERN cl_int (CL_API_CALL* f_clBuildProgram) (cl_program program, cl_uint num_devices, const cl_device_id *device_list, const char *options, void (CL_CALLBACK *pfn_notify)(cl_program program, void *user_data), void* user_data);
 CL_EXTERN cl_int (CL_API_CALL* f_clGetProgramBuildInfo) (cl_program program, cl_device_id device, cl_program_build_info param_name, size_t param_value_size, void *param_value, size_t *param_value_size_ret);
 CL_EXTERN cl_int (CL_API_CALL* f_clGetProgramInfo)(cl_program program, cl_program_info param_name, size_t param_value_size, void *param_value, size_t *param_value_size_ret);
-CL_EXTERN cl_int (CL_API_CALL* f_clRetainProgram) (cl_program program);
 CL_EXTERN cl_int (CL_API_CALL* f_clReleaseProgram) (cl_program program);
 
 CL_EXTERN cl_mem (CL_API_CALL* f_clCreateBuffer) (cl_context context, cl_mem_flags flags, size_t size, void *host_ptr, cl_int *errcode_ret);
@@ -331,7 +329,6 @@ CL_EXTERN cl_int(CL_API_CALL* f_clEnqueueReleaseVA_APIMediaSurfacesINTEL)(cl_com
 #define clBuildProgram f_clBuildProgram
 #define clGetProgramBuildInfo f_clGetProgramBuildInfo
 #define clGetProgramInfo f_clGetProgramInfo
-#define clRetainProgram f_clRetainProgram
 #define clReleaseProgram f_clReleaseProgram
 
 #define clCreateBuffer f_clCreateBuffer
@@ -1365,14 +1362,6 @@ protected:
     RGYOpenCLProgramAsync& requestCspCopyLocked(const std::string& options);
     std::mutex m_copyMutex;
     std::unordered_map<std::string, RGYOpenCLProgramAsync> m_copy;
-    struct ProgramCacheEntry {
-        // ビルド完了後に参加したスレッドも同じ結果を参照できるよう手動リセットとする。
-        unique_event finished = CreateEventUnique(nullptr, true, false);
-        cl_program program = nullptr;
-        uint64_t prog_id = 0;
-    };
-    std::mutex m_programCacheMutex;
-    std::unordered_map<std::string, std::shared_ptr<ProgramCacheEntry>> m_programCache;
     std::atomic<bool> m_frameCopyKernelFailed{ false };
     std::unique_ptr<RGYThreadPool> m_threadPool;
     int m_buildThreads;
