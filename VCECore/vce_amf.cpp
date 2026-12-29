@@ -40,8 +40,8 @@
 #endif
 
 #if defined(_WIN32) || defined(_WIN64)
-// 指定DXGIアダプタ(論理AMDアダプタ番号)に対応するDriverStoreディレクトリを取得する
-static tstring getAMFDriverStoreDirForAdapter(int logicalAdapterId) {
+// 指定DXGIアダプタ(論理AMDアダプタ番号)に対応するDriverStoreからAMFランタイムを探す
+static tstring getAMFRuntimeForAdapter(int logicalAdapterId) {
     const auto& adapterIndexes = DX11AdapterManager::getInstance(nullptr)->getAdapterIndexes();
     if (logicalAdapterId < 0 || logicalAdapterId >= (int)adapterIndexes.size()) {
         return tstring();
@@ -51,7 +51,7 @@ static tstring getAMFDriverStoreDirForAdapter(int logicalAdapterId) {
         return tstring();
     }
     ATL::CComPtr<IDXGIAdapter> pAdapter;
-    if (pFactory->EnumAdapters(adapterIndexes[logicalAdapterId], &pAdapter) == DXGI_ERROR_NOT_FOUND) {
+    if (FAILED(pFactory->EnumAdapters(adapterIndexes[logicalAdapterId], &pAdapter))) {
         return tstring();
     }
     DXGI_ADAPTER_DESC targetDesc = {};
@@ -66,7 +66,7 @@ static tstring getAMFDriverStoreDirForAdapter(int logicalAdapterId) {
         return tstring();
     }
 
-    tstring driverStoreDir;
+    tstring runtimePath;
     for (DWORD idx = 0; ; idx++) {
         TCHAR subKeyName[256] = {};
         DWORD subKeyNameLen = _countof(subKeyName);
@@ -85,50 +85,42 @@ static tstring getAMFDriverStoreDirForAdapter(int logicalAdapterId) {
             RegCloseKey(hAdapterKey);
             continue;
         }
-        const tstring matchingIdStr(matchingId);
+        const auto matchingIdStr = touppercase(tstring(matchingId));
         if (matchingIdStr.find(_T("VEN_1002")) == tstring::npos
             || matchingIdStr.find(deviceIdToken) == tstring::npos) {
             RegCloseKey(hAdapterKey);
             continue;
         }
 
-        // OpenGLDriverName / UserModeDriverName からDriverStoreパスを得る
-        auto tryExtractDir = [](HKEY hKey, const TCHAR *valueName) -> tstring {
-            DWORD typ2 = 0;
+        // OpenGLだけ別パッケージの場合があるため、各ドライバの隣にAMFがあるか確認する。
+        for (const auto name : { _T("UserModeDriverName"), _T("OpenGLDriverName") }) {
             DWORD size = 0;
-            if (RegQueryValueEx(hKey, valueName, nullptr, &typ2, nullptr, &size) != ERROR_SUCCESS || size == 0) {
-                return tstring();
+            const DWORD flags = RRF_RT_REG_SZ | RRF_RT_REG_MULTI_SZ;
+            if (RegGetValue(hAdapterKey, nullptr, name, flags, nullptr, nullptr, &size) != ERROR_SUCCESS || !size) {
+                continue;
             }
-            std::vector<TCHAR> buf(size / sizeof(TCHAR) + 1, _T('\0'));
-            if (RegQueryValueEx(hKey, valueName, nullptr, &typ2, (LPBYTE)buf.data(), &size) != ERROR_SUCCESS) {
-                return tstring();
+            std::vector<TCHAR> buf(size / sizeof(TCHAR) + 2, _T('\0'));
+            if (RegGetValue(hAdapterKey, nullptr, name, flags, nullptr, buf.data(), &size) != ERROR_SUCCESS) {
+                continue;
             }
-            tstring path = buf.data();
-            // REG_MULTI_SZや "{path}" 形式に対応
-            path = str_replace(path, _T("{"), _T(""));
-            path = str_replace(path, _T("}"), _T(""));
-            // 複数パスがスペース区切りの場合は先頭を使う
-            const auto spacePos = path.find(_T(' '));
-            if (spacePos != tstring::npos) {
-                path = path.substr(0, spacePos);
+            // REG_MULTI_SZの各パスを調べる。パス内の空白は保持する。
+            for (auto ptr = buf.data(); *ptr; ptr += _tcslen(ptr) + 1) {
+                const auto path = str_replace(str_replace(tstring(ptr), _T("{"), _T("")), _T("}"), _T(""));
+                const auto dir = PathRemoveFileSpecFixed(path).second;
+                if (dir.empty()) continue;
+                const auto dll = PathCombineS(dir, wstring_to_tstring(AMF_DLL_NAME));
+                if (rgy_file_exists(dll)) {
+                    runtimePath = dll;
+                    break;
+                }
             }
-            if (path.empty()) {
-                return tstring();
-            }
-            return PathRemoveFileSpecFixed(path).second;
-        };
-
-        driverStoreDir = tryExtractDir(hAdapterKey, _T("OpenGLDriverName"));
-        if (driverStoreDir.empty()) {
-            driverStoreDir = tryExtractDir(hAdapterKey, _T("UserModeDriverName"));
+            if (!runtimePath.empty()) break;
         }
         RegCloseKey(hAdapterKey);
-        if (!driverStoreDir.empty()) {
-            break;
-        }
+        if (!runtimePath.empty()) break;
     }
     RegCloseKey(hClassKey);
-    return driverStoreDir;
+    return runtimePath;
 }
 
 static tstring resolveAMFRuntimeDllPath(int deviceId) {
@@ -144,12 +136,8 @@ static tstring resolveAMFRuntimeDllPath(int deviceId) {
         }
     }
     for (const int adapterId : adaptersToTry) {
-        const auto dir = getAMFDriverStoreDirForAdapter(adapterId);
-        if (dir.empty()) {
-            continue;
-        }
-        const auto dllPath = dir + _T("\\") + wstring_to_tstring(AMF_DLL_NAME);
-        if (rgy_file_exists(dllPath)) {
+        const auto dllPath = getAMFRuntimeForAdapter(adapterId);
+        if (!dllPath.empty()) {
             return dllPath;
         }
     }
