@@ -1527,6 +1527,7 @@ void RGYFilterDegrain::resetTemporalState() {
     m_analysis.lastDuration = 0;
     m_analysis.lastAvailabilityDisableRefs.fill(true);
     m_analysis.event.reset();
+    m_lastSnapshotData.reset();
     clearDirectAnalyzeResult();
     clearFrameAnalysisData();
     for (auto &f : m_cacheFrameRefs) {
@@ -1587,6 +1588,7 @@ void RGYFilterDegrain::close() {
         luma.reset();
     }
     m_analysis.event.reset();
+    m_lastSnapshotData.reset();
     m_analysis.mvBytes = 0;
     m_analysis.sadBytes = 0;
     m_analysis.analysisLumaBytes = 0;
