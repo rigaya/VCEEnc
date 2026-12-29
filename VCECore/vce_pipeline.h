@@ -816,8 +816,7 @@ class PipelineTaskInput : public PipelineTask {
     int m_adaptResolutionMaxWidth;
     int m_adaptResolutionMaxHeight;
     std::unique_ptr<RGYOpenCLQueue> m_uploadQueue;
-#if defined(__linux__)
-    // Linux OpenCL入力向け: メインスレッドのGPU投入とSWデコード+CPU色空間変換を並列化するための先読みスレッド。
+    // OpenCL入力向け: メインスレッドのGPU投入とSWデコード+CPU色空間変換を並列化するための先読みスレッド。
     // OpenCLのmap/unmapとworkSurfs操作はメインスレッドのみで行い、ワーカースレッドはmap済みバッファへのLoadNextFrameのみを行う。
     static constexpr size_t PREFETCH_DEPTH = 3;
     struct PrefetchSlot {
@@ -839,20 +838,16 @@ class PipelineTaskInput : public PipelineTask {
     size_t m_prefetchInFlight;
     bool m_prefetchStop;
     bool m_prefetchWorkerEof;
-#endif
 public:
     PipelineTaskInput(amf::AMFContextPtr context, int64_t endPts, int outMaxQueueSize, RGYInput *input, std::shared_ptr<RGYOpenCLContext> cl,
         int adaptResolutionMaxWidth, int adaptResolutionMaxHeight, std::shared_ptr<RGYLog> log, bool enableAsyncPrefetch = false)
         : PipelineTask(PipelineTaskType::INPUT, context, outMaxQueueSize, log), m_input(input), m_cl(cl), m_endPts(endPts),
         m_lastInputWidth(0), m_lastInputHeight(0),
-        m_adaptResolutionMaxWidth(adaptResolutionMaxWidth), m_adaptResolutionMaxHeight(adaptResolutionMaxHeight), m_uploadQueue()
-#if defined(__linux__)
-        , m_enableAsyncPrefetch(enableAsyncPrefetch), m_prefetchThread(), m_prefetchMutex(),
+        m_adaptResolutionMaxWidth(adaptResolutionMaxWidth), m_adaptResolutionMaxHeight(adaptResolutionMaxHeight), m_uploadQueue(),
+        m_enableAsyncPrefetch(enableAsyncPrefetch), m_prefetchThread(), m_prefetchMutex(),
         m_prefetchEmpty(CreateEventUnique(nullptr, false, false)), m_prefetchFilled(CreateEventUnique(nullptr, false, false)),
         m_emptyPrefetchQueue(), m_filledPrefetchQueue(), m_prefetchInFlight(0), m_prefetchStop(false), m_prefetchWorkerEof(false)
-#endif
     {
-        (void)enableAsyncPrefetch;
     };
     // リーダーが出力するフレームの解像度を得る (avsw入力の解像度変更追従で使用)
     // GetInputFrameInfo()のsrcWidth/srcHeightはcrop適用前の値だが、このタスクは getInputCodec() == RGY_CODEC_UNKNOWN のときのみ生成される
@@ -875,9 +870,7 @@ public:
         }
     }
     virtual ~PipelineTaskInput() {
-#if defined(__linux__)
         stopPrefetchThread();
-#endif
         if (m_uploadQueue) {
             // 異常終了時に残ったmapも、専用キューが有効な間に解放して完了させる。
             m_outQeueue.clear();
@@ -886,11 +879,7 @@ public:
         }
     };
     virtual int additionalOutputSurfaces() const override {
-#if defined(__linux__)
         return m_enableAsyncPrefetch ? (int)PREFETCH_DEPTH : 0;
-#else
-        return 0;
-#endif
     }
     virtual void setStopWatch() override {
         m_stopwatch = std::make_unique<PipelineTaskStopWatch>(
@@ -909,7 +898,6 @@ public:
         info.height = std::max(info.height, m_adaptResolutionMaxHeight);
         return std::make_pair(info, m_outMaxQueueSize);
     };
-#if defined(__linux__)
     void startPrefetchThread() {
         if (m_prefetchThread.joinable()) return;
         m_prefetchStop = false;
@@ -1113,13 +1101,10 @@ public:
         if (refillErr != RGY_ERR_NONE) stopPrefetchThread();
         return refillErr;
     }
-#endif
     RGY_ERR LoadNextFrameCL() {
-#if defined(__linux__)
         if (m_enableAsyncPrefetch && m_workSurfs.bufCount() >= PREFETCH_DEPTH + 2) {
             return LoadNextFrameCLPrefetch();
         }
-#endif
         auto surfWork = getWorkSurf();
         if (surfWork == nullptr) {
             PrintMes(RGY_LOG_ERROR, _T("failed to get work surface for input.\n"));
@@ -1138,14 +1123,12 @@ public:
             clframe->frame.width = m_workSurfAllocWidth;
             clframe->frame.height = m_workSurfAllocHeight;
         }
-#if defined(__linux__)
         if (!m_uploadQueue) {
             m_uploadQueue = std::make_unique<RGYOpenCLQueue>(m_cl->createQueue(
                 m_cl->queue().devid(), m_cl->queue().getProperties() & CL_QUEUE_PROFILING_ENABLE));
             if (m_uploadQueue->get() == nullptr) return RGY_ERR_DEVICE_FAILED;
         }
-#endif
-        auto& uploadQueue = m_uploadQueue ? *m_uploadQueue : m_cl->queue();
+        auto& uploadQueue = *m_uploadQueue;
         // 先頭CspCropの完了まで下流が参照を保持するため、再取得時には前回の読み込みが終わっている。
         // ROCmの別キューmapの待機漏れを避け、mapには他キューのイベントを渡さない。
         auto err = clframe->queueMapBuffer(uploadQueue, CL_MAP_WRITE);
