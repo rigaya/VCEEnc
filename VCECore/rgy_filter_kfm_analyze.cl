@@ -38,8 +38,16 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #endif
 
-#if defined(KFM_ANALYZE_AMD_SG) && (KFM_ANALYZE_AMD_SG == 32 || KFM_ANALYZE_AMD_SG == 64)
+#ifndef __has_builtin
+#define __has_builtin(x) 0
+#endif
+#if bit_depth == 8 && defined(KFM_ANALYZE_AMD_SG) && (KFM_ANALYZE_AMD_SG == 32 || KFM_ANALYZE_AMD_SG == 64) \
+    && (__has_builtin(__builtin_amdgcn_sad_u8) || defined(cl_amd_media_ops))
+#define KFM_ANALYZE_AMD 1
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#if !__has_builtin(__builtin_amdgcn_sad_u8) && defined(cl_amd_media_ops)
+#pragma OPENCL EXTENSION cl_amd_media_ops : enable
+#endif
 #endif
 
 #define KFM_CAT_(a, b) a##b
@@ -799,11 +807,19 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean_sg16(
 }
 #endif
 
-#if bit_depth == 8 && defined(KFM_ANALYZE_AMD_SG) && (KFM_ANALYZE_AMD_SG == 32 || KFM_ANALYZE_AMD_SG == 64)
+#ifdef KFM_ANALYZE_AMD
 // AMD GPU (Wave32/Wave64) 向け高速版:
-// 1) short4 x 24本の差分演算をネイティブ1命令のv_sad_u8 + uint1本へ置き換え、VGPRを216/151 -> ~40へ劇的削減
+// 1) short4 x 24本の差分演算をネイティブ1命令のv_sad_u8(またはamd_sad) + uint1本へ置き換え、VGPRを劇的削減
 // 2) 縦2ブロック(12行)を連続処理して重複4行のグローバル読込(-25%)を削減
-// 3) 横隣接列の共有にds_bpermuteを使いSLM lcol(2KB)とbarrier #1を完全廃止、集計もsub_group_reduce_addでSLM 32B・barrier 1回へ圧縮
+// 3) 横隣接列の共有にds_bpermute(非対応環境はSLM+sub_group_barrier)を使い、集計もsub_group_reduce_addで圧縮
+static inline uint kfm_analyze_amd_sad_u8(const uint a, const uint b, const uint acc) {
+#if __has_builtin(__builtin_amdgcn_sad_u8)
+    return __builtin_amdgcn_sad_u8(a, b, acc);
+#else
+    return amd_sad(a, b, acc);
+#endif
+}
+
 static inline void kfm_analyze_col4_pair_8bit_amd(
     const __global uint *f0_u,
     const __global uint *f1_u,
@@ -832,46 +848,46 @@ static inline void kfm_analyze_col4_pair_8bit_amd(
     const uint b6 = f1_u[col4 + (yBase + 6) * pitch4];
     const uint b7 = f1_u[col4 + (yBase + 7) * pitch4];
 
-    const uint dE46  = __builtin_amdgcn_sad_u8(a4, a6, 0u);
-    const uint dO57  = __builtin_amdgcn_sad_u8(a5, a7, 0u);
-    const uint d56   = __builtin_amdgcn_sad_u8(a5, a6, 0u);
-    const uint m0_46 = __builtin_amdgcn_sad_u8(a4, b4, __builtin_amdgcn_sad_u8(a6, b6, 0u));
-    const uint m1_57 = __builtin_amdgcn_sad_u8(a5, b5, __builtin_amdgcn_sad_u8(a7, b7, 0u));
+    const uint dE46  = kfm_analyze_amd_sad_u8(a4, a6, 0u);
+    const uint dO57  = kfm_analyze_amd_sad_u8(a5, a7, 0u);
+    const uint d56   = kfm_analyze_amd_sad_u8(a5, a6, 0u);
+    const uint m0_46 = kfm_analyze_amd_sad_u8(a4, b4, kfm_analyze_amd_sad_u8(a6, b6, 0u));
+    const uint m1_57 = kfm_analyze_amd_sad_u8(a5, b5, kfm_analyze_amd_sad_u8(a7, b7, 0u));
 
-    const uint diffE_a0 = __builtin_amdgcn_sad_u8(a0, a2, __builtin_amdgcn_sad_u8(a2, a4, dE46));
-    const uint diffO_a0 = __builtin_amdgcn_sad_u8(a1, a3, __builtin_amdgcn_sad_u8(a3, a5, dO57));
-    const uint same0Pos = __builtin_amdgcn_sad_u8(a1, a2,
-        __builtin_amdgcn_sad_u8(a2, a3,
-        __builtin_amdgcn_sad_u8(a3, a4,
-        __builtin_amdgcn_sad_u8(a4, a5,
-        __builtin_amdgcn_sad_u8(a0, a7, d56)))));
+    const uint diffE_a0 = kfm_analyze_amd_sad_u8(a0, a2, kfm_analyze_amd_sad_u8(a2, a4, dE46));
+    const uint diffO_a0 = kfm_analyze_amd_sad_u8(a1, a3, kfm_analyze_amd_sad_u8(a3, a5, dO57));
+    const uint same0Pos = kfm_analyze_amd_sad_u8(a1, a2,
+        kfm_analyze_amd_sad_u8(a2, a3,
+        kfm_analyze_amd_sad_u8(a3, a4,
+        kfm_analyze_amd_sad_u8(a4, a5,
+        kfm_analyze_amd_sad_u8(a0, a7, d56)))));
     const int same0 = (int)same0Pos - (int)diffE_a0 - (int)diffO_a0;
 
     int mixed0;
     uint dEB46 = 0u, dOB57 = 0u, dA5B6 = 0u, dB5A6 = 0u;
     if (parity) {
-        dEB46 = __builtin_amdgcn_sad_u8(b4, b6, 0u);
-        dA5B6 = __builtin_amdgcn_sad_u8(a5, b6, 0u);
-        const uint diffE_b0 = __builtin_amdgcn_sad_u8(b0, b2, __builtin_amdgcn_sad_u8(b2, b4, dEB46));
-        const uint mixed0Pos = __builtin_amdgcn_sad_u8(a1, b2,
-            __builtin_amdgcn_sad_u8(b2, a3,
-            __builtin_amdgcn_sad_u8(a3, b4,
-            __builtin_amdgcn_sad_u8(b4, a5,
-            __builtin_amdgcn_sad_u8(b0, a7, dA5B6)))));
+        dEB46 = kfm_analyze_amd_sad_u8(b4, b6, 0u);
+        dA5B6 = kfm_analyze_amd_sad_u8(a5, b6, 0u);
+        const uint diffE_b0 = kfm_analyze_amd_sad_u8(b0, b2, kfm_analyze_amd_sad_u8(b2, b4, dEB46));
+        const uint mixed0Pos = kfm_analyze_amd_sad_u8(a1, b2,
+            kfm_analyze_amd_sad_u8(b2, a3,
+            kfm_analyze_amd_sad_u8(a3, b4,
+            kfm_analyze_amd_sad_u8(b4, a5,
+            kfm_analyze_amd_sad_u8(b0, a7, dA5B6)))));
         mixed0 = (int)mixed0Pos - (int)diffE_b0 - (int)diffO_a0;
     } else {
-        dOB57 = __builtin_amdgcn_sad_u8(b5, b7, 0u);
-        dB5A6 = __builtin_amdgcn_sad_u8(b5, a6, 0u);
-        const uint diffO_b0 = __builtin_amdgcn_sad_u8(b1, b3, __builtin_amdgcn_sad_u8(b3, b5, dOB57));
-        const uint mixed0Pos = __builtin_amdgcn_sad_u8(b1, a2,
-            __builtin_amdgcn_sad_u8(a2, b3,
-            __builtin_amdgcn_sad_u8(b3, a4,
-            __builtin_amdgcn_sad_u8(a4, b5,
-            __builtin_amdgcn_sad_u8(a0, b7, dB5A6)))));
+        dOB57 = kfm_analyze_amd_sad_u8(b5, b7, 0u);
+        dB5A6 = kfm_analyze_amd_sad_u8(b5, a6, 0u);
+        const uint diffO_b0 = kfm_analyze_amd_sad_u8(b1, b3, kfm_analyze_amd_sad_u8(b3, b5, dOB57));
+        const uint mixed0Pos = kfm_analyze_amd_sad_u8(b1, a2,
+            kfm_analyze_amd_sad_u8(a2, b3,
+            kfm_analyze_amd_sad_u8(b3, a4,
+            kfm_analyze_amd_sad_u8(a4, b5,
+            kfm_analyze_amd_sad_u8(a0, b7, dB5A6)))));
         mixed0 = (int)mixed0Pos - (int)diffE_a0 - (int)diffO_b0;
     }
-    const uint move0_0 = __builtin_amdgcn_sad_u8(a0, b0, __builtin_amdgcn_sad_u8(a2, b2, m0_46));
-    const uint move1_0 = __builtin_amdgcn_sad_u8(a1, b1, __builtin_amdgcn_sad_u8(a3, b3, m1_57));
+    const uint move0_0 = kfm_analyze_amd_sad_u8(a0, b0, kfm_analyze_amd_sad_u8(a2, b2, m0_46));
+    const uint move1_0 = kfm_analyze_amd_sad_u8(a1, b1, kfm_analyze_amd_sad_u8(a3, b3, m1_57));
     const int combe0_0 = parity ? same0 : mixed0;
     const int combe1_0 = parity ? mixed0 : same0;
     *outCol0 = (short4)((short)combe0_0, (short)move0_0, (short)combe1_0, (short)move1_0);
@@ -890,35 +906,35 @@ static inline void kfm_analyze_col4_pair_8bit_amd(
     const uint b10 = f1_u[col4 + (yBase + 10) * pitch4];
     const uint b11 = f1_u[col4 + (yBase + 11) * pitch4];
 
-    const uint diffE_a1 = __builtin_amdgcn_sad_u8(a6, a8, __builtin_amdgcn_sad_u8(a8, a10, dE46));
-    const uint diffO_a1 = __builtin_amdgcn_sad_u8(a7, a9, __builtin_amdgcn_sad_u8(a9, a11, dO57));
-    const uint same1Pos = __builtin_amdgcn_sad_u8(a6, a7,
-        __builtin_amdgcn_sad_u8(a7, a8,
-        __builtin_amdgcn_sad_u8(a8, a9,
-        __builtin_amdgcn_sad_u8(a9, a10,
-        __builtin_amdgcn_sad_u8(a4, a11, d56)))));
+    const uint diffE_a1 = kfm_analyze_amd_sad_u8(a6, a8, kfm_analyze_amd_sad_u8(a8, a10, dE46));
+    const uint diffO_a1 = kfm_analyze_amd_sad_u8(a7, a9, kfm_analyze_amd_sad_u8(a9, a11, dO57));
+    const uint same1Pos = kfm_analyze_amd_sad_u8(a6, a7,
+        kfm_analyze_amd_sad_u8(a7, a8,
+        kfm_analyze_amd_sad_u8(a8, a9,
+        kfm_analyze_amd_sad_u8(a9, a10,
+        kfm_analyze_amd_sad_u8(a4, a11, d56)))));
     const int same1 = (int)same1Pos - (int)diffE_a1 - (int)diffO_a1;
 
     int mixed1;
     if (parity) {
-        const uint diffE_b1 = __builtin_amdgcn_sad_u8(b6, b8, __builtin_amdgcn_sad_u8(b8, b10, dEB46));
-        const uint mixed1Pos = __builtin_amdgcn_sad_u8(b6, a7,
-            __builtin_amdgcn_sad_u8(a7, b8,
-            __builtin_amdgcn_sad_u8(b8, a9,
-            __builtin_amdgcn_sad_u8(a9, b10,
-            __builtin_amdgcn_sad_u8(b4, a11, dA5B6)))));
+        const uint diffE_b1 = kfm_analyze_amd_sad_u8(b6, b8, kfm_analyze_amd_sad_u8(b8, b10, dEB46));
+        const uint mixed1Pos = kfm_analyze_amd_sad_u8(b6, a7,
+            kfm_analyze_amd_sad_u8(a7, b8,
+            kfm_analyze_amd_sad_u8(b8, a9,
+            kfm_analyze_amd_sad_u8(a9, b10,
+            kfm_analyze_amd_sad_u8(b4, a11, dA5B6)))));
         mixed1 = (int)mixed1Pos - (int)diffE_b1 - (int)diffO_a1;
     } else {
-        const uint diffO_b1 = __builtin_amdgcn_sad_u8(b7, b9, __builtin_amdgcn_sad_u8(b9, b11, dOB57));
-        const uint mixed1Pos = __builtin_amdgcn_sad_u8(a6, b7,
-            __builtin_amdgcn_sad_u8(b7, a8,
-            __builtin_amdgcn_sad_u8(a8, b9,
-            __builtin_amdgcn_sad_u8(b9, a10,
-            __builtin_amdgcn_sad_u8(a4, b11, dB5A6)))));
+        const uint diffO_b1 = kfm_analyze_amd_sad_u8(b7, b9, kfm_analyze_amd_sad_u8(b9, b11, dOB57));
+        const uint mixed1Pos = kfm_analyze_amd_sad_u8(a6, b7,
+            kfm_analyze_amd_sad_u8(b7, a8,
+            kfm_analyze_amd_sad_u8(a8, b9,
+            kfm_analyze_amd_sad_u8(b9, a10,
+            kfm_analyze_amd_sad_u8(a4, b11, dB5A6)))));
         mixed1 = (int)mixed1Pos - (int)diffE_a1 - (int)diffO_b1;
     }
-    const uint move0_1 = __builtin_amdgcn_sad_u8(a8, b8, __builtin_amdgcn_sad_u8(a10, b10, m0_46));
-    const uint move1_1 = __builtin_amdgcn_sad_u8(a9, b9, __builtin_amdgcn_sad_u8(a11, b11, m1_57));
+    const uint move0_1 = kfm_analyze_amd_sad_u8(a8, b8, kfm_analyze_amd_sad_u8(a10, b10, m0_46));
+    const uint move1_1 = kfm_analyze_amd_sad_u8(a9, b9, kfm_analyze_amd_sad_u8(a11, b11, m1_57));
     const int combe0_1 = parity ? same1 : mixed1;
     const int combe1_1 = parity ? mixed1 : same1;
     *outCol1 = (short4)((short)combe0_1, (short)move0_1, (short)combe1_1, (short)move1_1);
@@ -934,14 +950,14 @@ static inline uchar kfm_analyze_block_move1_8bit_amd(
         const int pitch4 = pitch >> 2;
         const __global uint *p0 = (const __global uint *)f0 + (by * 4) * pitch4 + bx;
         const __global uint *p1 = (const __global uint *)f1 + (by * 4) * pitch4 + bx;
-        uint s = __builtin_amdgcn_sad_u8(p0[1 * pitch4 + 0], p1[1 * pitch4 + 0], 0u);
-        s = __builtin_amdgcn_sad_u8(p0[1 * pitch4 + 1], p1[1 * pitch4 + 1], s);
-        s = __builtin_amdgcn_sad_u8(p0[3 * pitch4 + 0], p1[3 * pitch4 + 0], s);
-        s = __builtin_amdgcn_sad_u8(p0[3 * pitch4 + 1], p1[3 * pitch4 + 1], s);
-        s = __builtin_amdgcn_sad_u8(p0[5 * pitch4 + 0], p1[5 * pitch4 + 0], s);
-        s = __builtin_amdgcn_sad_u8(p0[5 * pitch4 + 1], p1[5 * pitch4 + 1], s);
-        s = __builtin_amdgcn_sad_u8(p0[7 * pitch4 + 0], p1[7 * pitch4 + 0], s);
-        s = __builtin_amdgcn_sad_u8(p0[7 * pitch4 + 1], p1[7 * pitch4 + 1], s);
+        uint s = kfm_analyze_amd_sad_u8(p0[1 * pitch4 + 0], p1[1 * pitch4 + 0], 0u);
+        s = kfm_analyze_amd_sad_u8(p0[1 * pitch4 + 1], p1[1 * pitch4 + 1], s);
+        s = kfm_analyze_amd_sad_u8(p0[3 * pitch4 + 0], p1[3 * pitch4 + 0], s);
+        s = kfm_analyze_amd_sad_u8(p0[3 * pitch4 + 1], p1[3 * pitch4 + 1], s);
+        s = kfm_analyze_amd_sad_u8(p0[5 * pitch4 + 0], p1[5 * pitch4 + 0], s);
+        s = kfm_analyze_amd_sad_u8(p0[5 * pitch4 + 1], p1[5 * pitch4 + 1], s);
+        s = kfm_analyze_amd_sad_u8(p0[7 * pitch4 + 0], p1[7 * pitch4 + 0], s);
+        s = kfm_analyze_amd_sad_u8(p0[7 * pitch4 + 1], p1[7 * pitch4 + 1], s);
         return (uchar)min(s >> 4, 255u);
     }
     return kfm_analyze_block_move1(f0, f1, pitch, 1, 0, bx, by);
@@ -991,6 +1007,7 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean_amd(
         kfm_analyze_col4_pair_8bit_amd(f0_u, f1_u, pitch4, curParity, x, y0, has1, &col0, &col1);
     }
 
+#if __has_builtin(__builtin_amdgcn_ds_bpermute)
     const int peerR = min(lx + 1, KFM_ANALYZE_AMD_SG - 1) << 2;
     const uint2 c0u = as_uint2(col0);
     const short4 col0R = as_short4((uint2)(
@@ -1000,6 +1017,16 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean_amd(
     const short4 col1R = as_short4((uint2)(
         as_uint(__builtin_amdgcn_ds_bpermute(peerR, as_int(c1u.x))),
         as_uint(__builtin_amdgcn_ds_bpermute(peerR, as_int(c1u.y)))));
+#else
+    __local short4 lcol0[KFM_ANALYZE_AMD_LOCAL_Y][KFM_ANALYZE_AMD_LOCAL_X];
+    __local short4 lcol1[KFM_ANALYZE_AMD_LOCAL_Y][KFM_ANALYZE_AMD_LOCAL_X];
+    lcol0[ly][lx] = col0;
+    lcol1[ly][lx] = col1;
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    const int rx = min(lx + 1, KFM_ANALYZE_AMD_SG - 1);
+    const short4 col0R = lcol0[ly][rx];
+    const short4 col1R = lcol1[ly][rx];
+#endif
 
     uint pack0 = 0u;
     uint pack1 = 0u;
