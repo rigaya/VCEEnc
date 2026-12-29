@@ -2548,19 +2548,19 @@ protected:
     std::function<RGY_ERR(const VCERCParam *, amf::AMFComponentPtr &)> m_replaceEncoder;
     // 現在適用中のRCゾーンインデックス (-1 = 基本設定)
     int m_appliedDynamicRC;
-    static constexpr size_t INPUT_QUEUE_DEPTH = 24;
+    const size_t m_inputQueueDepth;
 public:
     PipelineTaskAMFEncode(
         amf::AMFComponentPtr enc, RGY_CODEC encCodec, AMFParams& encParams, amf::AMFContextPtr context, int outMaxQueueSize,
         RGYTimecode *timecode, RGYTimestamp *encTimestamp, rgy_rational<int> outputTimebase, const RGYHDR10Plus *hdr10plus, const DOVIRpu *doviRpu, bool statisticsFeedback, std::shared_ptr<RGYLog> log,
-        std::function<RGY_ERR(const VCERCParam *, amf::AMFComponentPtr &)> replaceEncoder, std::vector<VCERCParam> &dynamicRC)
+        std::function<RGY_ERR(const VCERCParam *, amf::AMFComponentPtr &)> replaceEncoder, std::vector<VCERCParam> &dynamicRC, size_t inputQueueDepth)
         : PipelineTaskEncodeCommon(PipelineTaskType::AMFENC, context, outMaxQueueSize, encCodec, timecode, encTimestamp, outputTimebase, hdr10plus, doviRpu, log),
         m_encoder(enc), m_encParams(encParams), m_bitStreamOut(),
         m_outputThread(), m_abortOutput(false), m_outputFinished(false), m_outputStatus(RGY_ERR_NONE), m_outputMutex(), m_outputQueue(), m_drainSent(false),
         m_inputThread(), m_abortInput(false), m_inputStatus(RGY_ERR_NONE), m_inputMutex(),
         m_inputReady(CreateEventUnique(nullptr, false, false)), m_inputSpace(CreateEventUnique(nullptr, false, false)), m_inputQueue(),
         m_inputBusy(false), m_submitTimeNs(0), m_submitTimeReported(false), m_statisticsFeedback(statisticsFeedback),
-        m_dynamicRC(dynamicRC), m_replaceEncoder(std::move(replaceEncoder)), m_appliedDynamicRC(-1) {
+        m_dynamicRC(dynamicRC), m_replaceEncoder(std::move(replaceEncoder)), m_appliedDynamicRC(-1), m_inputQueueDepth(inputQueueDepth) {
         PrintMes(RGY_LOG_DEBUG, _T("AMF statistics feedback for average QP: %s\n"), m_statisticsFeedback ? _T("enabled") : _T("disabled"));
     };
     virtual ~PipelineTaskAMFEncode() {
@@ -3037,7 +3037,7 @@ public:
             std::unique_lock<std::mutex> lock(m_inputMutex);
             // 非HOST入力は先行するHOSTの投入まで待ち、メモリ種別をまたいでも順序を保つ。
             while (!m_abortInput && m_inputStatus == RGY_ERR_NONE && !m_outputFinished
-                && (host ? m_inputQueue.size() >= INPUT_QUEUE_DEPTH : (!m_inputQueue.empty() || m_inputBusy))) {
+                && (host ? m_inputQueue.size() >= m_inputQueueDepth : (!m_inputQueue.empty() || m_inputBusy))) {
                 lock.unlock();
                 WaitForSingleObject(m_inputSpace.get(), INFINITE);
                 lock.lock();

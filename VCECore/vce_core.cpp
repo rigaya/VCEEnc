@@ -5372,7 +5372,9 @@ RGY_ERR VCECore::initPipeline(VCEParam *prm) {
         auto replaceEnc = [this](const VCERCParam *rc, amf::AMFComponentPtr &newEnc) {
             return this->replaceEncoderComponent(rc, newEnc);
         };
-        m_pipelineTasks.push_back(std::make_unique<PipelineTaskAMFEncode>(m_pEncoder, m_encCodec, m_params, m_dev->context(), 1, m_timecode.get(), m_encTimestamp.get(), m_outputTimebase, m_hdr10plus.get(), m_dovirpu.get(), amfNeedsAverageQPStatistics(m_pFileWriter.get(), m_encCodec, m_pLog.get()), m_pLog, replaceEnc, m_dynamicRC));
+        // KFMは複数フレームをまとめて出力するため、HOST転送の待ち行列をこの場合だけ広げる。
+        const size_t inputQueueDepth = prm->vpp.kfm.enable ? 16 : 6;
+        m_pipelineTasks.push_back(std::make_unique<PipelineTaskAMFEncode>(m_pEncoder, m_encCodec, m_params, m_dev->context(), 1, m_timecode.get(), m_encTimestamp.get(), m_outputTimebase, m_hdr10plus.get(), m_dovirpu.get(), amfNeedsAverageQPStatistics(m_pFileWriter.get(), m_encCodec, m_pLog.get()), m_pLog, replaceEnc, m_dynamicRC, inputQueueDepth));
     } else {
 #if ENABLE_VAAPI
         if (m_encVA) {
