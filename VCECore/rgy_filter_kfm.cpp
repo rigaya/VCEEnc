@@ -970,7 +970,8 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
                 if (program) {
                     // 隣接列の共有と行ごとの集計は、1行がちょうど1サブグループに対応する場合のみ成立する。
                     const RGYWorkSize local(amdSg, 128 / amdSg);
-                    auto kernel = program->kernel("kernel_kfm_analyze_count_cmflags_clean_amd");
+                    // コンパイラがAMD組み込み関数に未対応なら汎用版のみが生成される。
+                    auto kernel = program->kernel("kernel_kfm_analyze_count_cmflags_clean_amd", true);
                     if (kernel.get() && kernel.get()->get()) {
                         const auto launch = kernel.config(cl->queue(), local, local);
                         if (launch.subGroupSize() == (size_t)amdSg && launch.subGroupCount() == (size_t)(128 / amdSg)) {
