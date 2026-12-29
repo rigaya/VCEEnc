@@ -362,6 +362,7 @@ static int loadOpenCLDll() {
     LOAD(clBuildProgram);
     LOAD(clGetProgramBuildInfo);
     LOAD(clGetProgramInfo);
+    LOAD(clRetainProgram);
     LOAD(clReleaseProgram);
     LOAD(clCreateBuffer);
     LOAD(clCreateSubBuffer);
@@ -1440,6 +1441,16 @@ RGYOpenCLContext::~RGYOpenCLContext() {
 
     m_threadPool.reset();
     CL_LOG(RGY_LOG_DEBUG, _T("Closing CL Context...\n"));
+    {
+        std::lock_guard<std::mutex> lock(m_programCacheMutex);
+        for (auto &kv : m_programCache) {
+            if (kv.second && kv.second->program) {
+                clReleaseProgram(kv.second->program);
+                kv.second->program = nullptr;
+            }
+        }
+        m_programCache.clear();
+    }
     m_copy.clear();     CL_LOG(RGY_LOG_DEBUG, _T("Closed CL m_copy program.\n"));
     m_queue.clear();    CL_LOG(RGY_LOG_DEBUG, _T("Closed CL Queue.\n"));
     m_context.reset();  CL_LOG(RGY_LOG_DEBUG, _T("Closed CL Context.\n"));
@@ -3213,6 +3224,63 @@ std::unique_ptr<RGYOpenCLProgram> RGYOpenCLContext::buildProgram(const std::stri
     }
     CL_LOG(RGY_LOG_DEBUG, _T("building OpenCL source: size %u.\n"), datalen);
 
+    // 同一コンテキスト内で完全同一(options + source)の重複ビルドを排除する(singleflight)。
+    // 複数フィルタインスタンス(kfm内のrtgmc/degrain等)が並列に要求しても1回だけコンパイルし、
+    // 成功したcl_programをclRetainProgramで共有する(RGYOpenCLProgram自体は独立生成)。
+    std::string cacheKey;
+    cacheKey.reserve(options.size() + 1 + datalen);
+    cacheKey.append(options);
+    cacheKey.push_back('\0');
+    cacheKey.append(data, datalen);
+
+    std::shared_ptr<ProgramCacheEntry> cacheEntry;
+    bool isBuilder = false;
+    {
+        std::lock_guard<std::mutex> lock(m_programCacheMutex);
+        auto it = m_programCache.find(cacheKey);
+        if (it != m_programCache.end()) {
+            cacheEntry = it->second;
+        } else {
+            cacheEntry = std::make_shared<ProgramCacheEntry>();
+            m_programCache.emplace(cacheKey, cacheEntry);
+            isBuilder = true;
+        }
+    }
+    if (!isBuilder) {
+        std::unique_lock<std::mutex> lock(cacheEntry->mtx);
+        cacheEntry->cv.wait(lock, [&]() { return cacheEntry->finished; });
+        if (cacheEntry->program != nullptr) {
+            if (clRetainProgram(cacheEntry->program) == CL_SUCCESS) {
+                return std::make_unique<RGYOpenCLProgram>(cacheEntry->program, m_log, cacheEntry->prog_id);
+            }
+        }
+        return nullptr;
+    }
+
+    // 例外・早期return時も待機中スレッドを確実に起床させるためのガード
+    struct BuildCacheGuard {
+        RGYOpenCLContext *ctx;
+        const std::string &key;
+        std::shared_ptr<ProgramCacheEntry> entry;
+        bool committed = false;
+        ~BuildCacheGuard() {
+            if (!committed && entry) {
+                {
+                    std::lock_guard<std::mutex> lock(ctx->m_programCacheMutex);
+                    auto it = ctx->m_programCache.find(key);
+                    if (it != ctx->m_programCache.end() && it->second == entry) {
+                        ctx->m_programCache.erase(it);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(entry->mtx);
+                    entry->finished = true;
+                }
+                entry->cv.notify_all();
+            }
+        }
+    } cacheGuard{ this, cacheKey, cacheEntry, false };
+
     bool buildCrush = false;
     cl_int err = CL_SUCCESS;
     cl_program program = nullptr;
@@ -3223,6 +3291,12 @@ std::unique_ptr<RGYOpenCLProgram> RGYOpenCLContext::buildProgram(const std::stri
         }
     } catch (...) {
         CL_LOG(RGY_LOG_ERROR, _T("Error (clCreateProgramWithSource): Crush!\n"));
+        return nullptr;
+    }
+    if (err != CL_SUCCESS || program == nullptr) {
+        if (program) {
+            clReleaseProgram(program);
+        }
         return nullptr;
     }
 
@@ -3271,6 +3345,7 @@ std::unique_ptr<RGYOpenCLProgram> RGYOpenCLContext::buildProgram(const std::stri
         }
         if (err != CL_SUCCESS) {
             CL_LOG(loglevel, _T("Error (clBuildProgram): %s\n"), cl_errmes(err));
+            clReleaseProgram(program);
             return nullptr;
         }
     }
@@ -3287,6 +3362,15 @@ std::unique_ptr<RGYOpenCLProgram> RGYOpenCLContext::buildProgram(const std::stri
         // name_hint が空だった場合は "<inline:ID>" に更新 (記録後にIDが分かる)
         // → 設計上 recordProgramBuild の戻り値が prog_id なので、後段で上書きは不要
     }
+
+    if (clRetainProgram(program) == CL_SUCCESS) {
+        std::lock_guard<std::mutex> lock(cacheEntry->mtx);
+        cacheEntry->program = program;
+        cacheEntry->prog_id = prog_id;
+        cacheEntry->finished = true;
+        cacheGuard.committed = true;
+    }
+    cacheEntry->cv.notify_all();
 
     return std::make_unique<RGYOpenCLProgram>(program, m_log, prog_id);
 }
