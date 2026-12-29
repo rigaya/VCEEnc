@@ -535,6 +535,8 @@ RGY_ERR RGYFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<RGYFilterPa
                     sgblockLocalSizeL1 = 16;
                 }
             }
+        } else if (sgblockMode == 1 && RGYOpenCLDevice(m_cl->queue().devid()).info().vendor_id == 0x1002) {
+            sgblockExtraOptions += " -D DEGRAIN_MOTION_SEARCH_AMD=1";
         }
         auto appendSgblockOptions = [&](std::string &options, const int localSize) {
             options += strsprintf("%s%d%s%d",
