@@ -65,6 +65,12 @@
 #ifndef NNEDI_PRED_SUBGROUP_SIZE
 #define NNEDI_PRED_SUBGROUP_SIZE 0
 #endif
+#ifndef NNEDI_AMD
+#define NNEDI_AMD 0
+#endif
+#ifndef NNEDI_KHR_SUBGROUP
+#define NNEDI_KHR_SUBGROUP 0
+#endif
 #if NNEDI_PRED_K != (NNEDI_PRED_XDIA * NNEDI_PRED_YDIA)
 #error "NNEDI_PRED_K must match NNEDI_PRED_XDIA * NNEDI_PRED_YDIA"
 #endif
@@ -129,6 +135,8 @@
 #if !(NNEDI_PRED_SUBGROUP_SIZE == 16 || NNEDI_PRED_SUBGROUP_SIZE == 32)
 #error "NNEDI_PRED_SUBGROUP_SIZE must be 16 or 32 when NNEDI_PRED_SUBGROUP_OPT is enabled"
 #endif
+#endif
+#if NNEDI_PRED_SUBGROUP_OPT || NNEDI_KHR_SUBGROUP
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
 #endif
 
@@ -525,11 +533,19 @@ static inline void nnedi_prescreen_cache_weights(
     }
 }
 
+#if NNEDI_AMD
+// AMD GPUではprescreen重みを__global constのまま参照することでSMEM(スカラーキャッシュ/SGPR)に乗り、
+// LDS経由でのVGPR大量消費とレジスタスピルを回避できる。
+#define NNEDI_PRE_WEIGHT_AS __global
+#else
+#define NNEDI_PRE_WEIGHT_AS __local
+#endif
+
 #if NNEDI_BIT_DEPTH <= 8
 static inline void nnedi_prescreen_accumulate_pair_row_u8(
     const uint a0, const uint a1, const uint a2, const uint a3, const uint a4,
     const uint b0, const uint b1, const uint b2, const uint b3, const uint b4,
-    const __local float4 *restrict weights,
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict weights,
     float4 *restrict hiddenDot0,
     float4 *restrict hiddenDot1
 ) {
@@ -585,7 +601,7 @@ static inline float4 nnedi_prescreen_accumulate_aligned_window4(
     const int4 v2,
     const int4 v3,
     const int4 v4,
-    const __local float4 *restrict weights
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict weights
 ) {
     float4 sum = (float4)(0.0f);
     sum = fma((float4)((float)v0.z), weights[ 0], sum);
@@ -612,7 +628,7 @@ static inline float4 nnedi_prescreen_hidden_response4(
     const int refPitch4,
     const int xbase,
     const int ybase,
-    const __local float4 *restrict prescreenWeights
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict prescreenWeights
 ) {
     float4 sum = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
     for (int y = 0; y < NNEDI_PRE_SAMPLE_ROWS; y++) {
@@ -622,7 +638,7 @@ static inline float4 nnedi_prescreen_hidden_response4(
         const int4 v2 = nnedi_to_int4(ref4[xbase + 2 + refRow]);
         const int4 v3 = nnedi_to_int4(ref4[xbase + 3 + refRow]);
         const int4 v4 = nnedi_to_int4(ref4[xbase + 4 + refRow]);
-        const __local float4 *rowWeights = prescreenWeights + NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + y * NNEDI_PRE_ROW_TAPS;
+        const NNEDI_PRE_WEIGHT_AS float4 *rowWeights = prescreenWeights + NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + y * NNEDI_PRE_ROW_TAPS;
         sum += nnedi_prescreen_accumulate_aligned_window4(v0, v1, v2, v3, v4, rowWeights);
     }
     return sum;
@@ -630,7 +646,7 @@ static inline float4 nnedi_prescreen_hidden_response4(
 
 static inline float4 nnedi_prescreen_hidden_activation4(
     const float4 hiddenDot,
-    const __local float4 *restrict prescreenWeights
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict prescreenWeights
 ) {
     const float4 hiddenInput = fma(
         hiddenDot,
@@ -641,9 +657,9 @@ static inline float4 nnedi_prescreen_hidden_activation4(
 
 static inline float4 nnedi_prescreen_output_logits4(
     const float4 hiddenActivation,
-    const __local float4 *restrict prescreenWeights
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict prescreenWeights
 ) {
-    const __local float4 *outputMix = prescreenWeights + NNEDI_PRE_OUTPUT_MIX4_OFFSET;
+    const NNEDI_PRE_WEIGHT_AS float4 *outputMix = prescreenWeights + NNEDI_PRE_OUTPUT_MIX4_OFFSET;
     return (float4)(
         dot(hiddenActivation, outputMix[0]),
         dot(hiddenActivation, outputMix[1]),
@@ -657,7 +673,7 @@ static inline float4 nnedi_prescreen_classify4(
     const int refOffset,
     const int xbase,
     const int ybase,
-    const __local float4 *restrict prescreenWeights
+    const NNEDI_PRE_WEIGHT_AS float4 *restrict prescreenWeights
 ) {
     const __global Type4 *ref4 = (const __global Type4 *)(pRef + refOffset);
     const int refPitch4 = refPitch / (4 * (int)sizeof(Type));
@@ -829,19 +845,25 @@ __kernel void kernel_nnedi_prescreen_cubic(
     const int ybase0 = ty0 + get_group_id(1) * NNEDI_TILE_ROWS;
     const int ybase1 = ybase0 + 1;
 
+#if NNEDI_AMD
+    const __global float4 *restrict prescreenWeights = (const __global float4 *restrict)weights;
+#else
     __local float4 prescreenWeights[NNEDI_PRE_WEIGHT_FLOAT4_COUNT];
+#endif
 #if NNEDI_BIT_DEPTH <= 8
     // 5x4窓の横5倍・縦4倍の重複グローバル読込とfallback cubicの4回再読込を排除するため、
     // タイル+haloを1回のbarrierでSLMへキャッシュする (stride +5でバンク競合回避)。
     __local uint refTile[NNEDI_TILE_ROWS + 3][NNEDI_TILE_GROUPS_X + 5];
 #endif
-#if NNEDI_INTEL_SUBGROUP
+#if NNEDI_INTEL_SUBGROUP || NNEDI_KHR_SUBGROUP
     __local int candidateCount[64];
 #else
     __local int candidateCount[NNEDI_PRE_THREADS];
 #endif
 
+#if !NNEDI_AMD
     nnedi_prescreen_cache_weights(prescreenWeights, weights, tid, NNEDI_PRE_THREADS);
+#endif
 #if NNEDI_BIT_DEPTH <= 8
     {
         const int tileW4 = NNEDI_TILE_GROUPS_X + 4;
@@ -882,7 +904,12 @@ __kernel void kernel_nnedi_prescreen_cubic(
         uint a4 = refTile[ty0 + 0][tx + 4];
         c0 = a2;
 
+#if NNEDI_AMD
+        // AMD LLVMの過度な展開・重み先読みによるVGPR爆発(256/spill)を抑止するためループを展開しない。
+        __attribute__((opencl_unroll_hint(1)))
+#else
         #pragma unroll
+#endif
         for (int y = 0; y < NNEDI_PRE_SAMPLE_ROWS; y++) {
             const uint b0 = refTile[ty0 + y + 1][tx + 0];
             const uint b1 = refTile[ty0 + y + 1][tx + 1];
@@ -893,7 +920,7 @@ __kernel void kernel_nnedi_prescreen_cubic(
             else if (y == 1) c2 = b2;
             else if (y == 2) c3 = b2;
             else c4 = b2;
-            const __local float4 *rowWeights = prescreenWeights + NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + y * NNEDI_PRE_ROW_TAPS;
+            const NNEDI_PRE_WEIGHT_AS float4 *rowWeights = prescreenWeights + NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + y * NNEDI_PRE_ROW_TAPS;
             nnedi_prescreen_accumulate_pair_row_u8(
                 a0, a1, a2, a3, a4,
                 b0, b1, b2, b3, b4,
@@ -944,6 +971,20 @@ __kernel void kernel_nnedi_prescreen_cubic(
         if (lane == 0u) {
             numblocks[bid] = total;
         }
+    }
+#elif NNEDI_KHR_SUBGROUP
+    const int sgSum = sub_group_reduce_add(num);
+    if (get_sub_group_local_id() == 0u) {
+        candidateCount[get_sub_group_id()] = sgSum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid == 0) {
+        const uint numSg = get_num_sub_groups();
+        int total = 0;
+        for (uint i = 0u; i < numSg; i++) {
+            total += candidateCount[i];
+        }
+        numblocks[bid] = total;
     }
 #else
     candidateCount[tid] = num;
