@@ -181,21 +181,26 @@ class PipelineTaskSurface {
 private:
     RGYFrame *surf;
     std::atomic<int> *ref;
+    RGYOpenCLEvent m_readyEvent;
 public:
-    PipelineTaskSurface() : surf(nullptr), ref(nullptr) {};
+    PipelineTaskSurface() : surf(nullptr), ref(nullptr), m_readyEvent() {};
     PipelineTaskSurface(std::pair<RGYFrame *, std::atomic<int> *> surf_) : PipelineTaskSurface(surf_.first, surf_.second) {};
-    PipelineTaskSurface(RGYFrame *surf_, std::atomic<int> *ref_) : surf(surf_), ref(ref_) { if (surf) (*ref)++; };
-    PipelineTaskSurface(const PipelineTaskSurface& obj) : surf(obj.surf), ref(obj.ref) { if (surf) (*ref)++; }
+    PipelineTaskSurface(RGYFrame *surf_, std::atomic<int> *ref_) : surf(surf_), ref(ref_), m_readyEvent() { if (surf) (*ref)++; };
+    PipelineTaskSurface(const PipelineTaskSurface& obj) : surf(obj.surf), ref(obj.ref), m_readyEvent(obj.m_readyEvent) { if (surf) (*ref)++; }
     PipelineTaskSurface &operator=(const PipelineTaskSurface &obj) {
         if (this != &obj) { // 自身の代入チェック
             surf = obj.surf;
             ref = obj.ref;
+            m_readyEvent = obj.m_readyEvent;
             if (surf) (*ref)++;
         }
         return *this;
     }
     ~PipelineTaskSurface() { reset(); }
-    void reset() { if (surf) (*ref)--; surf = nullptr; ref = nullptr; }
+    void reset() { if (surf) (*ref)--; surf = nullptr; ref = nullptr; m_readyEvent.reset(); }
+    void setReadyEvent(const RGYOpenCLEvent& ev) { m_readyEvent = ev; }
+    const RGYOpenCLEvent& readyEvent() const { return m_readyEvent; }
+    void clearReadyEvent() { m_readyEvent.reset(); }
     bool operator !() const {
         return frame() == nullptr;
     }
@@ -623,10 +628,11 @@ protected:
     //       確保サイズと論理解像度は必ず別管理すること。混同するとmap範囲外書き込み(LoadNextFrameCL()のコメント参照)を招く
     int m_workSurfAllocWidth;
     int m_workSurfAllocHeight;
+    RGYFrameInfo m_workSurfAllocInfo;
 public:
-    PipelineTask() : m_type(PipelineTaskType::UNKNOWN), m_context(), m_outQeueue(), m_workSurfs(), m_inFrames(0), m_outFrames(0), m_outMaxQueueSize(0), m_log(), m_workSurfAllocWidth(0), m_workSurfAllocHeight(0) {};
+    PipelineTask() : m_type(PipelineTaskType::UNKNOWN), m_context(), m_outQeueue(), m_workSurfs(), m_inFrames(0), m_outFrames(0), m_outMaxQueueSize(0), m_log(), m_workSurfAllocWidth(0), m_workSurfAllocHeight(0), m_workSurfAllocInfo() {};
     PipelineTask(PipelineTaskType type, amf::AMFContextPtr conetxt, int outMaxQueueSize, std::shared_ptr<RGYLog> log) :
-        m_type(type), m_context(conetxt), m_outQeueue(), m_workSurfs(), m_inFrames(0), m_outFrames(0), m_outMaxQueueSize(outMaxQueueSize), m_log(log), m_stopwatch(), m_workSurfAllocWidth(0), m_workSurfAllocHeight(0) {
+        m_type(type), m_context(conetxt), m_outQeueue(), m_workSurfs(), m_inFrames(0), m_outFrames(0), m_outMaxQueueSize(outMaxQueueSize), m_log(log), m_stopwatch(), m_workSurfAllocWidth(0), m_workSurfAllocHeight(0), m_workSurfAllocInfo() {
     };
     virtual ~PipelineTask() {
         // 出力キューはワークサーフェスへの参照を持つため、プールより先に解放する。
@@ -732,6 +738,9 @@ protected:
         return RGY_ERR_NONE;
     }
 public:
+    virtual cl_mem_flags workSurfaceCLMemFlags() const {
+        return CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR;
+    }
     RGY_ERR workSurfacesAllocCL(const int numFrames, const RGYFrameInfo &frame, RGYOpenCLContext *cl) {
         auto sts = workSurfacesClear();
         if (sts != RGY_ERR_NONE) {
@@ -741,15 +750,17 @@ public:
         PrintMes(RGY_LOG_DEBUG, _T("allocWorkSurfaces:   cleared old surfaces: %s.\n"), get_err_mes(sts));
 
         // OpenCLフレームの確保
+        const cl_mem_flags memFlags = workSurfaceCLMemFlags();
         std::vector<std::unique_ptr<RGYCLFrame>> frames(numFrames);
         for (size_t i = 0; i < frames.size(); i++) {
-            //CPUとのやり取りが効率化できるよう、CL_MEM_ALLOC_HOST_PTR を指定する
-            //これでmap/unmapで可能な場合コピーが発生しない
-            frames[i] = cl->createFrameBuffer(frame, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR);
+            //CPUとのやり取りが効率化できるよう、既定ではCL_MEM_ALLOC_HOST_PTRを指定する
+            //dGPUの非同期ステージング時はVRAM直確保(CL_MEM_READ_WRITE)とする
+            frames[i] = cl->createFrameBuffer(frame, memFlags);
         }
         m_workSurfs.setSurfaces(frames);
         m_workSurfAllocWidth = frame.width;   // 実際に確保したサイズを記録する。requiredSurfOut()の戻り値ではなく必ずここの実引数から取ること
         m_workSurfAllocHeight = frame.height;
+        m_workSurfAllocInfo = frame;
         return RGY_ERR_NONE;
     }
     RGY_ERR workSurfacesAllocSys(const int numFrames, const RGYFrameInfo& frame, bool passHWFrame = false) {
@@ -817,8 +828,13 @@ class PipelineTaskInput : public PipelineTask {
     // OpenCL入力向け: メインスレッドのGPU投入とSWデコード+CPU色空間変換を並列化するための先読みスレッド。
     // OpenCLのmap/unmapとworkSurfs操作はメインスレッドのみで行い、ワーカースレッドはmap済みバッファへのLoadNextFrameのみを行う。
     static constexpr size_t PREFETCH_DEPTH = 3;
+    struct StagingSlot {
+        std::unique_ptr<RGYCLFrame> frame;
+        RGYOpenCLEvent uploadEvent;
+    };
     struct PrefetchSlot {
         PipelineTaskSurface surfWork;
+        size_t stagingIdx = 0;
         int surfaceWidth = 0;
         int surfaceHeight = 0;
         RGY_ERR err = RGY_ERR_NONE;
@@ -827,6 +843,9 @@ class PipelineTaskInput : public PipelineTask {
         RGYInput::PrefetchProgress progress;
     };
     bool m_enableAsyncPrefetch;
+    bool m_useDeviceStaging;
+    std::vector<StagingSlot> m_stagingSlots;
+    std::deque<size_t> m_freeStagingSlots;
     std::thread m_prefetchThread;
     std::mutex m_prefetchMutex;
     unique_event m_prefetchEmpty;
@@ -836,17 +855,29 @@ class PipelineTaskInput : public PipelineTask {
     size_t m_prefetchInFlight;
     bool m_prefetchStop;
     bool m_prefetchWorkerEof;
+    static bool isDiscreteCLDevice(const std::shared_ptr<RGYOpenCLContext>& cl) {
+        if (!cl || cl->queue().devid() == nullptr) return false;
+        cl_bool unified = CL_TRUE;
+        if (clGetDeviceInfo(cl->queue().devid(), CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof(unified), &unified, nullptr) != CL_SUCCESS) {
+            return false;
+        }
+        return unified == CL_FALSE;
+    }
 public:
     PipelineTaskInput(amf::AMFContextPtr context, int64_t endPts, int outMaxQueueSize, RGYInput *input, std::shared_ptr<RGYOpenCLContext> cl,
         int adaptResolutionMaxWidth, int adaptResolutionMaxHeight, std::shared_ptr<RGYLog> log, bool enableAsyncPrefetch = false)
         : PipelineTask(PipelineTaskType::INPUT, context, outMaxQueueSize, log), m_input(input), m_cl(cl), m_endPts(endPts),
         m_lastInputWidth(0), m_lastInputHeight(0),
         m_adaptResolutionMaxWidth(adaptResolutionMaxWidth), m_adaptResolutionMaxHeight(adaptResolutionMaxHeight), m_uploadQueue(),
-        m_enableAsyncPrefetch(enableAsyncPrefetch), m_prefetchThread(), m_prefetchMutex(),
+        m_enableAsyncPrefetch(enableAsyncPrefetch), m_useDeviceStaging(enableAsyncPrefetch && isDiscreteCLDevice(cl)),
+        m_stagingSlots(), m_freeStagingSlots(), m_prefetchThread(), m_prefetchMutex(),
         m_prefetchEmpty(CreateEventUnique(nullptr, false, false)), m_prefetchFilled(CreateEventUnique(nullptr, false, false)),
         m_emptyPrefetchQueue(), m_filledPrefetchQueue(), m_prefetchInFlight(0), m_prefetchStop(false), m_prefetchWorkerEof(false)
     {
     };
+    virtual cl_mem_flags workSurfaceCLMemFlags() const override {
+        return m_useDeviceStaging ? CL_MEM_READ_WRITE : (CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR);
+    }
     // リーダーが出力するフレームの解像度を得る (avsw入力の解像度変更追従で使用)
     // GetInputFrameInfo()のsrcWidth/srcHeightはcrop適用前の値だが、このタスクは getInputCodec() == RGY_CODEC_UNKNOWN のときのみ生成される
     // = リーダー側でcrop適用済みなので、cropを差し引いた値がサーフェスに載る解像度となる (initFilters()のcropRequiredがfalseになるのと同じ条件)
@@ -915,7 +946,9 @@ public:
                     slot = std::move(m_emptyPrefetchQueue.front());
                     m_emptyPrefetchQueue.pop_front();
                 }
-                auto mappedframe = slot.surfWork.cl()->mappedHost();
+                auto mappedframe = m_useDeviceStaging
+                    ? m_stagingSlots[slot.stagingIdx].frame->mappedHost()
+                    : slot.surfWork.cl()->mappedHost();
                 slot.progress.frameIn = frameIn;
                 auto err = m_input->loadPrefetchedFrame(mappedframe, slot.progress);
                 frameIn = slot.progress.frameIn;
@@ -959,7 +992,9 @@ public:
             while (!q.empty()) {
                 auto slot = std::move(q.front());
                 q.pop_front();
-                if (slot.surfWork != nullptr && slot.surfWork.cl() != nullptr && m_uploadQueue) {
+                if (m_useDeviceStaging) {
+                    m_freeStagingSlots.push_back(slot.stagingIdx);
+                } else if (slot.surfWork != nullptr && slot.surfWork.cl() != nullptr && m_uploadQueue) {
                     auto clframe = slot.surfWork.cl();
                     clframe->unmapBuffer(*m_uploadQueue);
                     m_uploadQueue->flush();
@@ -971,7 +1006,47 @@ public:
         };
         unmapRemaining(m_emptyPrefetchQueue);
         unmapRemaining(m_filledPrefetchQueue);
+        if (m_useDeviceStaging && !m_stagingSlots.empty()) {
+            for (auto& st : m_stagingSlots) {
+                if (st.uploadEvent() != nullptr) {
+                    st.uploadEvent.wait();
+                    st.uploadEvent.reset();
+                }
+                if (st.frame && st.frame->isMapped() && m_uploadQueue) {
+                    st.frame->unmapBuffer(*m_uploadQueue);
+                    m_uploadQueue->flush();
+                    st.frame->mapWait();
+                }
+            }
+            m_stagingSlots.clear();
+            m_freeStagingSlots.clear();
+        }
         m_prefetchInFlight = 0;
+    }
+
+    RGY_ERR initStagingSlots() {
+        if (!m_useDeviceStaging || !m_stagingSlots.empty()) {
+            return RGY_ERR_NONE;
+        }
+        const size_t numSlots = PREFETCH_DEPTH + 1;
+        m_stagingSlots.resize(numSlots);
+        m_freeStagingSlots.clear();
+        for (size_t i = 0; i < numSlots; i++) {
+            auto frame = m_cl->createFrameBuffer(m_workSurfAllocInfo, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR);
+            if (!frame) {
+                return RGY_ERR_MEMORY_ALLOC;
+            }
+            auto err = frame->queueMapBuffer(*m_uploadQueue, CL_MAP_WRITE);
+            if (err == RGY_ERR_NONE) err = m_uploadQueue->flush();
+            if (err == RGY_ERR_NONE) err = frame->mapWait();
+            if (err != RGY_ERR_NONE) {
+                PrintMes(RGY_LOG_ERROR, _T("Failed to map staging buffer: %s.\n"), get_err_mes(err));
+                return err;
+            }
+            m_stagingSlots[i].frame = std::move(frame);
+            m_freeStagingSlots.push_back(i);
+        }
+        return RGY_ERR_NONE;
     }
 
     RGY_ERR refillPrefetchSlots(const size_t targetDepth) {
@@ -979,6 +1054,31 @@ public:
             {
                 std::lock_guard<std::mutex> lock(m_prefetchMutex);
                 if (m_prefetchWorkerEof) break;
+            }
+            if (m_useDeviceStaging) {
+                if (m_freeStagingSlots.empty()) {
+                    if (m_prefetchInFlight == 0) return RGY_ERR_NOT_ENOUGH_BUFFER;
+                    break;
+                }
+                const size_t stagingIdx = m_freeStagingSlots.front();
+                m_freeStagingSlots.pop_front();
+                if (m_stagingSlots[stagingIdx].uploadEvent() != nullptr) {
+                    auto err = m_stagingSlots[stagingIdx].uploadEvent.wait();
+                    m_stagingSlots[stagingIdx].uploadEvent.reset();
+                    if (err != RGY_ERR_NONE) {
+                        m_freeStagingSlots.push_front(stagingIdx);
+                        return err;
+                    }
+                }
+                PrefetchSlot slot;
+                slot.stagingIdx = stagingIdx;
+                {
+                    std::lock_guard<std::mutex> lock(m_prefetchMutex);
+                    m_emptyPrefetchQueue.push_back(std::move(slot));
+                    m_prefetchInFlight++;
+                }
+                SetEvent(m_prefetchEmpty.get());
+                continue;
             }
             PipelineTaskSurface surfWork = (m_prefetchInFlight == 0) ? getWorkSurf() : m_workSurfs.getFreeSurf();
             if (surfWork == nullptr) {
@@ -1026,6 +1126,13 @@ public:
                 m_cl->queue().devid(), m_cl->queue().getProperties() & CL_QUEUE_PROFILING_ENABLE));
             if (m_uploadQueue->get() == nullptr) return RGY_ERR_DEVICE_FAILED;
         }
+        if (m_useDeviceStaging) {
+            auto stErr = initStagingSlots();
+            if (stErr != RGY_ERR_NONE) {
+                stopPrefetchThread();
+                return stErr;
+            }
+        }
         startPrefetchThread();
         auto refillErr = refillPrefetchSlots(PREFETCH_DEPTH);
         if (refillErr != RGY_ERR_NONE) {
@@ -1048,6 +1155,65 @@ public:
             if (m_prefetchInFlight > 0) {
                 m_prefetchInFlight--;
             }
+        }
+        if (m_useDeviceStaging) {
+            auto mappedframe = m_stagingSlots[slot.stagingIdx].frame->mappedHost();
+            auto err = slot.err;
+            if (err == RGY_ERR_NONE) {
+                err = m_input->publishPrefetchProgress(slot.progress);
+            }
+            if (m_endPts >= 0
+                && (int64_t)mappedframe->timestamp() != AV_NOPTS_VALUE
+                && (int64_t)mappedframe->timestamp() >= m_endPts) {
+                m_freeStagingSlots.push_back(slot.stagingIdx);
+                stopPrefetchThread();
+                return RGY_ERR_MORE_BITSTREAM;
+            }
+            if (err != RGY_ERR_NONE) {
+                m_freeStagingSlots.push_back(slot.stagingIdx);
+                stopPrefetchThread();
+                return err;
+            }
+            auto surfWork = getWorkSurf();
+            if (surfWork == nullptr) {
+                m_freeStagingSlots.push_back(slot.stagingIdx);
+                stopPrefetchThread();
+                PrintMes(RGY_LOG_ERROR, _T("failed to get work surface for input.\n"));
+                return RGY_ERR_NOT_ENOUGH_BUFFER;
+            }
+            auto devFrame = surfWork.cl();
+            devFrame->setPropertyFrom(mappedframe);
+            printInputResolutionChange(slot.readerWidth, slot.readerHeight);
+            devFrame->frame.width = slot.readerWidth;
+            devFrame->frame.height = slot.readerHeight;
+            RGYFrameInfo srcInfo = mappedframe->frame;
+            srcInfo.width = slot.readerWidth;
+            srcInfo.height = slot.readerHeight;
+            srcInfo.mem_type = RGY_MEM_TYPE_CPU;
+            RGYOpenCLEvent uploadEvent;
+            // dGPU向け: 常駐ピン留めステージングから専用転送キューでVRAMへ非同期HtoD転送する。
+            auto clerr = m_cl->copyFrame(&devFrame->frame, &srcInfo, nullptr, *m_uploadQueue, {}, &uploadEvent);
+            if (clerr == RGY_ERR_NONE) {
+                clerr = m_uploadQueue->flush();
+            }
+            m_stagingSlots[slot.stagingIdx].uploadEvent = uploadEvent;
+            m_freeStagingSlots.push_back(slot.stagingIdx);
+            if (clerr != RGY_ERR_NONE) {
+                PrintMes(RGY_LOG_ERROR, _T("Failed to upload staged input frame: %s.\n"), get_err_mes(clerr));
+                stopPrefetchThread();
+                return clerr;
+            }
+            surfWork.frame()->setDuration(mappedframe->duration());
+            surfWork.frame()->setTimestamp(mappedframe->timestamp());
+            surfWork.frame()->setPicstruct(mappedframe->picstruct());
+            surfWork.frame()->setFlags(mappedframe->flags());
+            surfWork.frame()->setDataList(mappedframe->dataList());
+            surfWork.frame()->setInputFrameId(m_inFrames++);
+            surfWork.setReadyEvent(uploadEvent);
+            m_outQeueue.push_back(std::make_unique<PipelineTaskOutputSurf>(surfWork));
+            refillErr = refillPrefetchSlots(PREFETCH_DEPTH);
+            if (refillErr != RGY_ERR_NONE) stopPrefetchThread();
+            return refillErr;
         }
         auto clframe = slot.surfWork.cl();
         auto mappedframe = clframe->mappedHost();
@@ -3548,8 +3714,17 @@ public:
     }
     virtual RGY_ERR sendFrame(std::unique_ptr<PipelineTaskOutput>& frame) override {
         if (m_stopwatch) m_stopwatch->set(0);
-        if (m_prevInputFrame.size() > 0) {
-            //前回投入したフレームの処理が完了していることを確認したうえで参照を破棄することでロックを解放する
+        while (!m_prevInputFrame.empty()) {
+            bool ready = false;
+            auto readyErr = m_prevInputFrame.front()->isDependReady(ready);
+            if (readyErr != RGY_ERR_NONE) return readyErr;
+            if (!ready) break;
+            auto prevframe = std::move(m_prevInputFrame.front());
+            m_prevInputFrame.pop_front();
+            prevframe->depend_clear();
+        }
+        if (m_prevInputFrame.size() >= 2) {
+            // 入力サーフェス枯渇を防ぐため、未完了フレームが上限に達した場合のみ先頭を同期解放する。
             auto prevframe = std::move(m_prevInputFrame.front());
             m_prevInputFrame.pop_front();
             prevframe->depend_clear();
@@ -3706,6 +3881,17 @@ public:
                 RGYFrameInfo *outInfo[16] = { 0 };
                 RGYOpenCLEvent inputReleaseEvent;
                 const bool trackInputRelease = ifilter == 0 && !drainFrame;
+                if (trackInputRelease && !m_prevInputFrame.empty()) {
+                    if (auto *surface = dynamic_cast<PipelineTaskOutputSurf *>(m_prevInputFrame.back().get()); surface != nullptr) {
+                        const auto& readyEv = surface->surf().readyEvent();
+                        if (readyEv() != nullptr) {
+                            // 別キューでの非同期HtoD完了をGPU側バリアで待機してから先頭フィルタを実行する。
+                            const auto waitErr = m_cl->queue().enqueueWait(readyEv);
+                            if (waitErr != RGY_ERR_NONE) return waitErr;
+                            surface->surf().clearReadyEvent();
+                        }
+                    }
+                }
                 auto sts_filter = m_vpFilters[ifilter]->filter(&input, (RGYFrameInfo **)&outInfo, &nOutFrames,
                     m_cl->queue(), trackInputRelease ? &inputReleaseEvent : nullptr);
                 if (sts_filter != RGY_ERR_NONE) {
