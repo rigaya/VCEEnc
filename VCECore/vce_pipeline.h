@@ -181,7 +181,8 @@ class PipelineTaskSurface {
 private:
     RGYFrame *surf;
     std::atomic<int> *ref;
-    RGYOpenCLEvent m_readyEvent;
+    // 先読みスロットのコピー間で空イベントの格納領域を共有しない。
+    std::optional<RGYOpenCLEvent> m_readyEvent;
 public:
     PipelineTaskSurface() : surf(nullptr), ref(nullptr), m_readyEvent() {};
     PipelineTaskSurface(std::pair<RGYFrame *, std::atomic<int> *> surf_) : PipelineTaskSurface(surf_.first, surf_.second) {};
@@ -199,7 +200,7 @@ public:
     ~PipelineTaskSurface() { reset(); }
     void reset() { if (surf) (*ref)--; surf = nullptr; ref = nullptr; m_readyEvent.reset(); }
     void setReadyEvent(const RGYOpenCLEvent& ev) { m_readyEvent = ev; }
-    const RGYOpenCLEvent& readyEvent() const { return m_readyEvent; }
+    const std::optional<RGYOpenCLEvent>& readyEvent() const { return m_readyEvent; }
     void clearReadyEvent() { m_readyEvent.reset(); }
     bool operator !() const {
         return frame() == nullptr;
@@ -3884,9 +3885,9 @@ public:
                 if (trackInputRelease && !m_prevInputFrame.empty()) {
                     if (auto *surface = dynamic_cast<PipelineTaskOutputSurf *>(m_prevInputFrame.back().get()); surface != nullptr) {
                         const auto& readyEv = surface->surf().readyEvent();
-                        if (readyEv() != nullptr) {
+                        if (readyEv && (*readyEv)() != nullptr) {
                             // 別キューでの非同期HtoD完了をGPU側バリアで待機してから先頭フィルタを実行する。
-                            const auto waitErr = m_cl->queue().enqueueWait(readyEv);
+                            const auto waitErr = m_cl->queue().enqueueWait(*readyEv);
                             if (waitErr != RGY_ERR_NONE) return waitErr;
                             surface->surf().clearReadyEvent();
                         }
