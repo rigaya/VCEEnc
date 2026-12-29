@@ -296,9 +296,10 @@ static inline degrain_motion_search_search_context_t degrain_motion_search_make_
     context.maxY = DEGRAIN_PEL * (height + DEGRAIN_PAD - sourceBaseY - DEGRAIN_BLK_SIZE);
     context.minX = -DEGRAIN_PEL * (sourceBaseX + DEGRAIN_PAD);
     context.minY = -DEGRAIN_PEL * (sourceBaseY + DEGRAIN_PAD);
-    const int sadHalf = (int)(seed.sad_metric >> 1);
     context.motionCostWeight = 0;
-    if (blockGridY > 0 && DEGRAIN_LOW_SAD_WEIGHT_SCALE > 0) {
+#if DEGRAIN_LOW_SAD_WEIGHT_SCALE > 0
+    if (blockGridY > 0) {
+        const int sadHalf = (int)(seed.sad_metric >> 1);
         const long denomLL = (long)DEGRAIN_LOW_SAD_WEIGHT_SCALE + (long)sadHalf;
         const long denom2 = denomLL * denomLL;
         const int motionCostWeight = (denom2 > 0)
@@ -306,6 +307,7 @@ static inline degrain_motion_search_search_context_t degrain_motion_search_make_
             : DEGRAIN_MOTION_COST_SCALE;
         context.motionCostWeight = motionCostWeight * DEGRAIN_MOTION_SEARCH_COST_INPUT_SCALE;
     }
+#endif
     return context;
 }
 
@@ -522,9 +524,8 @@ static inline uint degrain_motion_search_sum_candidate_sad_lanes(
 #if DEGRAIN_MOTION_SEARCH_SUBGROUP
 #if DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE > 0
     const uint subgroupSize = (uint)DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE;
-    const int useSubgroup = subgroupSize <= (uint)DEGRAIN_BLK_SIZE
-        && (((uint)DEGRAIN_BLK_SIZE % subgroupSize) == 0u)
-        && (((uint)DEGRAIN_MOTION_SEARCH_SEARCH_LOCAL_SIZE % subgroupSize) == 0u);
+    // ローカルサイズはブロック幅の8倍なので、幅を割り切れば両方の条件を満たす。
+    const int useSubgroup = ((uint)DEGRAIN_BLK_SIZE % subgroupSize) == 0u;
 #else
     const uint subgroupSize = get_sub_group_size();
     const uint subgroupCountInWorkgroup = get_num_sub_groups();
@@ -1776,6 +1777,9 @@ __kernel void kernel_degrain_mv_spatial_refine(
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
 #endif
 
+#ifndef __has_builtin
+#define __has_builtin(x) 0
+#endif
 #ifndef DEGRAIN_MOTION_SEARCH_AMD
 #define DEGRAIN_MOTION_SEARCH_AMD 0
 #endif
@@ -1838,13 +1842,28 @@ static inline uint degrain_motion_search_sad_u4_word(const uint a, const uint b)
     return (uint)((ushort)(d.x + d.y) + (ushort)(d.z + d.w));
 }
 
+#if DEGRAIN_MOTION_SEARCH_AMD && defined(cl_amd_media_ops)
+#pragma OPENCL EXTENSION cl_amd_media_ops : enable
+#endif
+
+static inline uint degrain_motion_search_amd_sad_word(const uint a, const uint b, const uint acc) {
+#if DEGRAIN_MOTION_SEARCH_AMD && __has_builtin(__builtin_amdgcn_sad_u8)
+    return __builtin_amdgcn_sad_u8(a, b, acc);
+#elif DEGRAIN_MOTION_SEARCH_AMD && defined(cl_amd_media_ops)
+    return amd_sad(a, b, acc);
+#else
+    const ushort4 d = abs(convert_short4(as_uchar4(a)) - convert_short4(as_uchar4(b)));
+    return acc + (uint)((ushort)(d.x + d.y) + (ushort)(d.z + d.w));
+#endif
+}
+
 static inline uint degrain_motion_search_sgblock_sad_u4(const uint4 src4, const uint4 ref4) {
-#if DEGRAIN_MOTION_SEARCH_AMD
+#if DEGRAIN_MOTION_SEARCH_AMD && (__has_builtin(__builtin_amdgcn_sad_u8) || defined(cl_amd_media_ops))
     // AMD GPUではネイティブ1命令のv_sad_u8で4バイト単位のSADを直接累積する。
-    uint acc = __builtin_amdgcn_sad_u8(src4.x, ref4.x, 0u);
-    acc = __builtin_amdgcn_sad_u8(src4.y, ref4.y, acc);
-    acc = __builtin_amdgcn_sad_u8(src4.z, ref4.z, acc);
-    return __builtin_amdgcn_sad_u8(src4.w, ref4.w, acc);
+    uint acc = degrain_motion_search_amd_sad_word(src4.x, ref4.x, 0u);
+    acc = degrain_motion_search_amd_sad_word(src4.y, ref4.y, acc);
+    acc = degrain_motion_search_amd_sad_word(src4.z, ref4.z, acc);
+    return degrain_motion_search_amd_sad_word(src4.w, ref4.w, acc);
 #else
     // 4ワード分をushort4のまま合算してから水平集約することで、水平加算命令を削減する (最大値 4*255=1020 < 65535)。
     ushort4 acc = abs(convert_short4(as_uchar4(src4.x)) - convert_short4(as_uchar4(ref4.x)));
@@ -2733,11 +2752,12 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_sgblo
 #define DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC 0
 #endif
 
-#if DEGRAIN_MOTION_SEARCH_AMD && DEGRAIN_MOTION_SEARCH_SGBLOCK == 1 && DEGRAIN_MOTION_SEARCH_SGBLOCK_WIDE_LOAD && DEGRAIN_PEL <= 1 && DEGRAIN_BLK_SIZE == 32 && defined(DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE) && (DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE == 32 || DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE == 64)
+#if DEGRAIN_MOTION_SEARCH_AMD \
+    && DEGRAIN_MOTION_SEARCH_SGBLOCK == 1 && DEGRAIN_MOTION_SEARCH_SGBLOCK_WIDE_LOAD && DEGRAIN_PEL <= 1 && DEGRAIN_BLK_SIZE == 32 && defined(DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE) && (DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE == 32 || DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE == 64)
 // AMD GPU (Wave32/Wave64) 向け8bit 32x32専用レジスタ保持高速経路:
 // Wave32は1レーンあたり2行x16B (uint4 x 2 = 8 VGPR)、Wave64は1行x16B (uint4 x 1 = 4 VGPR) で
 // ソースブロックを完全にレジスタ常駐させ、SLMソース転送(8KB)とprivate配列スピル(232-256B)を排除しつつ
-// v_sad_u8命令とds_bpermute行共有でhex6/square8を高速評価する。
+// v_sad_u8(またはamd_sad)命令と行共有でhex6/square8を高速評価する。
 #define DEGRAIN_MOTION_SEARCH_SGBLOCK_AMD_REG_SRC 1
 
 static inline uint4 degrain_motion_search_amd_shift_r1(const uint4 w, const uint tail) {
@@ -2765,10 +2785,14 @@ static inline uint4 degrain_motion_search_amd_shift_r3(const uint4 w, const uint
 }
 
 static inline uint degrain_motion_search_amd_sad_u4_acc(const uint4 src4, const uint4 ref4, uint acc) {
-    acc = __builtin_amdgcn_sad_u8(src4.x, ref4.x, acc);
-    acc = __builtin_amdgcn_sad_u8(src4.y, ref4.y, acc);
-    acc = __builtin_amdgcn_sad_u8(src4.z, ref4.z, acc);
-    return __builtin_amdgcn_sad_u8(src4.w, ref4.w, acc);
+#if __has_builtin(__builtin_amdgcn_sad_u8) || defined(cl_amd_media_ops)
+    acc = degrain_motion_search_amd_sad_word(src4.x, ref4.x, acc);
+    acc = degrain_motion_search_amd_sad_word(src4.y, ref4.y, acc);
+    acc = degrain_motion_search_amd_sad_word(src4.z, ref4.z, acc);
+    return degrain_motion_search_amd_sad_word(src4.w, ref4.w, acc);
+#else
+    return acc + degrain_motion_search_sgblock_sad_u4(src4, ref4);
+#endif
 }
 
 static inline uint4 degrain_motion_search_amd_load_src_row16_clamp(
@@ -2912,6 +2936,7 @@ static inline void degrain_motion_search_amd_load_ref20(
     uint *outTail) {
     const __global uint *p4 = (const __global uint *)refRowAligned4;
     const uint4 r0 = vload4(0, p4 + laneHalf * 4);
+#if __has_builtin(__builtin_amdgcn_ds_bpermute)
     // 偶数レーンの+16..+23は隣接する奇数レーン(lane^1)のr0.x/r0.yと一致するためds_bpermuteで共有する。
     const int peerAddr = (lane ^ 1) << 2;
     uint r1x = as_uint(__builtin_amdgcn_ds_bpermute(peerAddr, as_int(r0.x)));
@@ -2920,6 +2945,12 @@ static inline void degrain_motion_search_amd_load_ref20(
         r1x = p4[8];
         r1y = (bitShift != 0u) ? p4[9] : 0u;
     }
+#else
+    (void)lane;
+    // ds_bpermute非対応環境(HSAIL等)は同一キャッシュライン上の+4/+5ワードを直接読む。
+    const uint r1x = p4[laneHalf * 4 + 4];
+    const uint r1y = (bitShift != 0u) ? p4[laneHalf * 4 + 5] : 0u;
+#endif
     if (bitShift == 0u) {
         *outW = r0;
         *outTail = r1x;
