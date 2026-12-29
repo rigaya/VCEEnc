@@ -412,7 +412,8 @@ RGY_ERR VCEDevice::initOpenCLContext(const int deviceId, const bool interopD3d9,
     if (!selectedPlatform) {
         return RGY_ERR_DEVICE_LOST;
     }
-    selectedPlatform->setDev(selectedPlatform->devs()[selectCLDevice],
+    const auto selectedCLDeviceId = selectedPlatform->devs()[selectCLDevice];
+    selectedPlatform->setDev(selectedCLDeviceId,
 #if ENABLE_D3D9
         (interopD3d9) ? m_dx9.GetDevice() :
 #endif //#if ENABLE_D3D9
@@ -434,7 +435,8 @@ RGY_ERR VCEDevice::initOpenCLContext(const int deviceId, const bool interopD3d9,
         if (clPerfTimelineSec != 0.0) {
             const uint64_t window_ns = (clPerfTimelineSec < 0.0) ? 0
                 : (uint64_t)(clPerfTimelineSec * 1e9);
-            RGYOpenCLPerfCollector::instance().enableTimeline(window_ns, selectedPlatform->devs()[selectCLDevice]);
+            // setDev後にdevs()は選択済み1件のみになるため、退避しておいたIDを渡す。
+            RGYOpenCLPerfCollector::instance().enableTimeline(window_ns, selectedCLDeviceId);
             PrintMes(RGY_LOG_DEBUG, _T("OpenCL perf timeline enabled: %.1f sec\n"), clPerfTimelineSec);
         }
     }
