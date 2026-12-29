@@ -682,13 +682,11 @@ public:
     }
     // mfx関連とそうでないtaskのやり取りでロックが必要
     bool requireSync(const PipelineTaskType nextTaskType) const {
-#if defined(__linux__)
-        // LinuxではOPENCL->AMFENCのHOSTサーフェス投入でDtoH完了待ちを入力スレッドへ移し、
+        // OPENCL->AMFENCのサーフェス投入で完了待ちとSubmitInputを入力スレッドへ移し、
         // メインスレッドの次フレーム処理(デコード・フィルタ投入)と並列化する。
         if (m_type == PipelineTaskType::OPENCL && nextTaskType == PipelineTaskType::AMFENC) {
             return false;
         }
-#endif
         return isAMFTask(m_type) != isAMFTask(nextTaskType);
     }
     int workSurfacesAllocPriority() const {
@@ -2568,13 +2566,7 @@ public:
     void setEnc(amf::AMFComponentPtr encode) { m_encoder = encode; };
     virtual void setStopWatch() override {
         m_stopwatch = std::make_unique<PipelineTaskStopWatch>(
-            std::vector<tstring>{ _T("GetFramePorperties"), _T("getOutputBitstream"),
-#if defined(__linux__)
-                _T("EnqueueInput"),
-#else
-                _T("SubmitInput"),
-#endif
-                _T("Drain") },
+            std::vector<tstring>{ _T("GetFramePorperties"), _T("getOutputBitstream"), _T("EnqueueInput"), _T("Drain") },
             std::vector<tstring>{_T("")}
         );
     }
@@ -2728,7 +2720,6 @@ public:
     // 中止応答が遅れる点だけリスクとして維持する (設計書 §6-6)。
     RGY_ERR restartEncoder(const int targetDynamicRC, const int inputFrameId, const int64_t pts) {
         const int prevRC = m_appliedDynamicRC;
-#if defined(__linux__)
         // 入力スレッドの排水待ち: 既存ドレイン経路と同じ条件 (キュー空 + 投入中なし)。
         // 境界フレームより前のフレームが非同期投入されている可能性があるため、
         // 全部旧エンコーダに投入し終わるまで待つ。
@@ -2746,7 +2737,6 @@ public:
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-#endif
         // 旧コンポーネントのドレイン (AMF_INPUT_FULLの間リトライ、既存ドレイン経路と同じ扱い)。
         // 出力スレッドは QueryOutput を AMF_EOF まで続け、全ビットストリームを m_outputQueue に
         // 積み、終了時に m_outputFinished=true を立てる (既存機構をそのまま使う)。
@@ -2845,7 +2835,6 @@ public:
         }
     }
 
-#if defined(__linux__)
     void startInputThread() {
         if (m_inputThread.joinable()) return;
         m_inputThread = std::thread([this]() {
@@ -2867,9 +2856,22 @@ public:
                 auto *output = static_cast<PipelineTaskOutputSurf *>(item.get());
                 auto status = output->waitDependencies();
                 if (status == RGY_ERR_NONE) {
-                    const auto start = std::chrono::steady_clock::now();
-                    status = submitSurface(output->surf().amf()->detachSurface());
-                    m_submitTimeNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+                    auto surf = output->surf().amf()->detachSurface();
+#if ENABLE_D3D11
+                    if (surf && surf->GetMemoryType() == amf::AMF_MEMORY_OPENCL) {
+                        amf::AMFContext::AMFOpenCLLocker locker(m_context);
+                        const auto ar = surf->Convert(amf::AMF_MEMORY_DX11);
+                        if (ar != AMF_OK) {
+                            PrintMes(RGY_LOG_ERROR, _T("Failed to convert encoder input surface to DX11: %s.\n"), AMFRetString(ar));
+                            status = err_to_rgy(ar);
+                        }
+                    }
+#endif
+                    if (status == RGY_ERR_NONE) {
+                        const auto start = std::chrono::steady_clock::now();
+                        status = submitSurface(surf);
+                        m_submitTimeNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+                    }
                 } else {
                     PrintMes(RGY_LOG_ERROR, _T("入力フレームの転送待機に失敗しました: %s.\n"), get_err_mes(status));
                 }
@@ -2884,7 +2886,6 @@ public:
             }
         });
     }
-#endif
 
     virtual std::vector<std::unique_ptr<PipelineTaskOutput>> getOutput(const bool sync) override {
         {
@@ -2899,10 +2900,8 @@ public:
 
     virtual RGY_ERR sendFrame(std::unique_ptr<PipelineTaskOutput>& frame) override {
         startOutputThread();
-#if defined(__linux__)
         startInputThread();
         if (m_inputStatus != RGY_ERR_NONE) return m_inputStatus.load();
-#endif
         if (m_stopwatch) m_stopwatch->set(0);
         if (frame && frame->type() != PipelineTaskOutputType::SURFACE) {
             PrintMes(RGY_LOG_ERROR, _T("Invalid frame type.\n"));
@@ -2961,7 +2960,6 @@ public:
         if (m_stopwatch) m_stopwatch->add(0, 0);
 
         if (drain) {
-#if defined(__linux__)
             bool inputPending = false;
             {
                 std::lock_guard<std::mutex> lock(m_inputMutex);
@@ -2972,7 +2970,6 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 return RGY_ERR_MORE_SURFACE;
             }
-#endif
             if (!m_drainSent) {
                 AMF_RESULT ar = AMF_OK;
                 try {
@@ -3001,26 +2998,28 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 return RGY_ERR_MORE_SURFACE;
             }
-#if defined(__linux__)
             if (m_stopwatch && !m_submitTimeReported) {
                 PrintMes(RGY_LOG_INFO, _T("AMFENC: 入力スレッド:SubmitInput : %.3f ms\n"), m_submitTimeNs.load() * 1.0e-6);
                 m_submitTimeReported = true;
             }
-#endif
             return m_outputStatus.load();
         }
 
+        const auto memType = pSurface->GetMemoryType();
 #if defined(__linux__)
-        const bool host = pSurface->GetMemoryType() == amf::AMF_MEMORY_HOST;
-        if (!host) {
+        const bool asyncSubmit = memType == amf::AMF_MEMORY_HOST;
+#else
+        const bool asyncSubmit = memType == amf::AMF_MEMORY_OPENCL || memType == amf::AMF_MEMORY_HOST;
+#endif
+        if (!asyncSubmit) {
             const auto err = static_cast<PipelineTaskOutputSurf *>(frame.get())->waitDependencies();
             if (err != RGY_ERR_NONE) return err;
         }
         {
             std::unique_lock<std::mutex> lock(m_inputMutex);
-            // 非HOST入力は先行するHOSTの投入まで待ち、メモリ種別をまたいでも順序を保つ。
+            // 非対象入力は先行する非同期投入の完了まで待ち、メモリ種別をまたいでも順序を保つ。
             while (!m_abortInput && m_inputStatus == RGY_ERR_NONE && !m_outputFinished
-                && (host ? m_inputQueue.size() >= m_inputQueueDepth : (!m_inputQueue.empty() || m_inputBusy))) {
+                && (asyncSubmit ? m_inputQueue.size() >= m_inputQueueDepth : (!m_inputQueue.empty() || m_inputBusy))) {
                 lock.unlock();
                 WaitForSingleObject(m_inputSpace.get(), INFINITE);
                 lock.lock();
@@ -3031,9 +3030,9 @@ public:
                 const auto status = m_outputStatus.load();
                 return status == RGY_ERR_MORE_DATA ? RGY_ERR_UNDEFINED_BEHAVIOR : status;
             }
-            if (host) m_inputQueue.push_back(std::move(frame));
+            if (asyncSubmit) m_inputQueue.push_back(std::move(frame));
         }
-        if (!host) {
+        if (!asyncSubmit) {
             const auto status = submitSurface(surfEncodeIn->detachSurface());
             if (m_stopwatch) m_stopwatch->add(0, 2);
             return status;
@@ -3041,11 +3040,6 @@ public:
         SetEvent(m_inputReady.get());
         if (m_stopwatch) m_stopwatch->add(0, 2);
         return RGY_ERR_NONE;
-#else
-        const auto status = submitSurface(surfEncodeIn->detachSurface());
-        if (m_stopwatch) m_stopwatch->add(0, 2);
-        return status;
-#endif
     }
 };
 
@@ -3851,11 +3845,10 @@ public:
                 }
             }
             if (workSurfaceType() == PipelineTaskSurfaceType::SYS
-#if defined(__linux__)
                 || surfVppOutInfo.mem_type == RGY_MEM_TYPE_CPU
-#endif
+                || surfVppOut.amf() != nullptr
             ) {
-                // VAエンコーダおよびLinux AMF非同期入力スレッドがイベントを待てるよう、DtoHを明示的に投入する。
+                // VAエンコーダおよびAMF非同期入力スレッドがイベントを待てるよう、最終変換を明示的に投入する。
                 auto flushErr = m_cl->queue().flush();
                 if (flushErr != RGY_ERR_NONE) return flushErr;
             }
