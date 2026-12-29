@@ -3242,13 +3242,13 @@ std::unique_ptr<RGYOpenCLProgram> RGYOpenCLContext::buildProgram(const std::stri
             cacheEntry = it->second;
         } else {
             cacheEntry = std::make_shared<ProgramCacheEntry>();
+            if (!cacheEntry->finished) return nullptr;
             m_programCache.emplace(cacheKey, cacheEntry);
             isBuilder = true;
         }
     }
     if (!isBuilder) {
-        std::unique_lock<std::mutex> lock(cacheEntry->mtx);
-        cacheEntry->cv.wait(lock, [&]() { return cacheEntry->finished; });
+        if (WaitForSingleObject(cacheEntry->finished.get(), INFINITE) != WAIT_OBJECT_0) return nullptr;
         if (cacheEntry->program != nullptr) {
             if (clRetainProgram(cacheEntry->program) == CL_SUCCESS) {
                 return std::make_unique<RGYOpenCLProgram>(cacheEntry->program, m_log, cacheEntry->prog_id);
@@ -3272,11 +3272,7 @@ std::unique_ptr<RGYOpenCLProgram> RGYOpenCLContext::buildProgram(const std::stri
                         ctx->m_programCache.erase(it);
                     }
                 }
-                {
-                    std::lock_guard<std::mutex> lock(entry->mtx);
-                    entry->finished = true;
-                }
-                entry->cv.notify_all();
+                SetEvent(entry->finished.get());
             }
         }
     } cacheGuard{ this, cacheKey, cacheEntry, false };
@@ -3364,13 +3360,11 @@ std::unique_ptr<RGYOpenCLProgram> RGYOpenCLContext::buildProgram(const std::stri
     }
 
     if (clRetainProgram(program) == CL_SUCCESS) {
-        std::lock_guard<std::mutex> lock(cacheEntry->mtx);
         cacheEntry->program = program;
         cacheEntry->prog_id = prog_id;
-        cacheEntry->finished = true;
+        SetEvent(cacheEntry->finished.get());
         cacheGuard.committed = true;
     }
-    cacheEntry->cv.notify_all();
 
     return std::make_unique<RGYOpenCLProgram>(program, m_log, prog_id);
 }

@@ -53,7 +53,7 @@
 
 #include "rgy_osdep.h"
 #include <atomic>
-#include <condition_variable>
+#include "rgy_event.h"
 #include <mutex>
 #ifndef CL_TARGET_OPENCL_VERSION
 #define CL_TARGET_OPENCL_VERSION 210
@@ -1366,9 +1366,8 @@ protected:
     std::mutex m_copyMutex;
     std::unordered_map<std::string, RGYOpenCLProgramAsync> m_copy;
     struct ProgramCacheEntry {
-        std::mutex mtx;
-        std::condition_variable cv;
-        bool finished = false;
+        // ビルド完了後に参加したスレッドも同じ結果を参照できるよう手動リセットとする。
+        unique_event finished = CreateEventUnique(nullptr, true, false);
         cl_program program = nullptr;
         uint64_t prog_id = 0;
     };
