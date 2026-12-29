@@ -372,6 +372,7 @@ protected:
     PipelineTaskSurface m_surf;
     std::unique_ptr<PipelineTaskOutput> m_dependencyFrame;
     std::vector<RGYOpenCLEvent> m_clevents;
+    bool m_rawMapPending = false;
 public:
     PipelineTaskOutputSurf(PipelineTaskSurface surf) :
         PipelineTaskOutput(PipelineTaskOutputType::SURFACE), m_surf(surf), m_dependencyFrame(), m_clevents() {
@@ -385,6 +386,10 @@ public:
         m_clevents.push_back(clevent);
     };
     virtual ~PipelineTaskOutputSurf() {
+        // 書き込み中断時もダウンロード用キューが有効なうちに先行mapを解放する。
+        if (m_rawMapPending) {
+            m_surf.cl()->resetMappedFrame();
+        }
         depend_clear();
         m_surf.reset();
     };
@@ -408,6 +413,7 @@ public:
         if (clframe->isMapped()) {
             return RGY_ERR_NONE;
         }
+        m_rawMapPending = true;
         auto err = clframe->queueMapBuffer(*clqueue, CL_MAP_READ, m_clevents);
         if (err != RGY_ERR_NONE) {
             return err;
@@ -464,6 +470,7 @@ public:
         // unmapBuffer()はmapオブジェクト自体を保持するため、そのままだとサーフェス再利用時に
         // isMapped()がtrueのままとなり、unmap済みのnullポインタを出力してしまう。
         clframe->resetMappedFrame();
+        m_rawMapPending = false;
         return (err != RGY_ERR_NONE) ? err : unmapErr;
     }
 
@@ -3943,6 +3950,8 @@ public:
         }
     };
     virtual ~PipelineTaskOutputRaw() {
+        // 基底クラスのデストラクタでは既にm_queueDownloadが破棄されている。
+        m_outQeueue.clear();
         if (m_writer) {
             m_writer->WriteNextFrame((RGYFrame *)nullptr);
         }
