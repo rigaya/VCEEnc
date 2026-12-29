@@ -938,12 +938,13 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
     // 約19%高速化するが、Xe以降の256GRF世代(Arc A310等)ではUVのWG並列度低下で逆効果になるため世代で使い分ける。
     const bool isIntelGen11OrOlder = (devInfo.vendor_id == 0x8086 && devInfo.ip_version_intel > 0 && (devInfo.ip_version_intel >> 22) < 12);
     m_analyzeIntelSg16 = (bitDepth == 8) && hasIntelSubgroups && hasIntelReqdSg && isIntelGen11OrOlder;
-    m_analyzeAmdSg = 0;
+    m_analyzeAmdSg.reset();
+    int amdSg = 0;
 #if ENCODER_VCEENC
     if (!m_analyzeIntelSg16 && bitDepth == 8 && devInfo.vendor_id == 0x1002
         && (subgroupSupport == RGYOpenCLSubGroupSupport::STD20KHR || subgroupSupport == RGYOpenCLSubGroupSupport::STD22)
         && (devInfo.wavefront_width_amd == 32 || devInfo.wavefront_width_amd == 64)) {
-        m_analyzeAmdSg = devInfo.wavefront_width_amd;
+        amdSg = devInfo.wavefront_width_amd;
     }
 #endif
     for (size_t i = 0; i < KFM_RESOURCE_NAMES.size(); ++i) {
@@ -958,8 +959,37 @@ RGY_ERR RGYFilterKfm::loadPrograms(const RGYFilterParamKfm& prm) {
             }
         } else if (i == KFM_PROG_ANALYZE && m_analyzeIntelSg16) {
             programOptions += " -D KFM_ANALYZE_SUBGROUP=2";
-        } else if (i == KFM_PROG_ANALYZE && m_analyzeAmdSg > 0) {
-            programOptions += strsprintf(" -cl-std=CL2.0 -D KFM_ANALYZE_AMD_SG=%d", m_analyzeAmdSg);
+        } else if (i == KFM_PROG_ANALYZE && amdSg > 0) {
+            programOptions += strsprintf(" -cl-std=CL2.0 -D KFM_ANALYZE_AMD_SG=%d", amdSg);
+            // 再初期化後に古いビルドが完了しても、別のプログラムの判定結果を書き換えないようにする。
+            auto verifiedSg = std::make_shared<int>(0);
+            m_analyzeAmdSg = verifiedSg;
+            m_programs[i].set(m_cl->threadPool()->enqueue([
+                cl = m_cl, log = m_pLog, baseOptions = options, programOptions, amdSg, verifiedSg]() {
+                auto program = cl->buildResource(KFM_RESOURCE_NAMES[KFM_PROG_ANALYZE], _T("EXE_DATA"), programOptions);
+                if (program) {
+                    // 隣接列の共有と行ごとの集計は、1行がちょうど1サブグループに対応する場合のみ成立する。
+                    const RGYWorkSize local(amdSg, 128 / amdSg);
+                    auto kernel = program->kernel("kernel_kfm_analyze_count_cmflags_clean_amd");
+                    if (kernel.get() && kernel.get()->get()) {
+                        const auto launch = kernel.config(cl->queue(), local, local);
+                        if (launch.subGroupSize() == (size_t)amdSg && launch.subGroupCount() == (size_t)(128 / amdSg)) {
+                            *verifiedSg = amdSg;
+                            return program;
+                        }
+                    }
+                    // 同じプログラムに汎用版も含まれるため、幅が合わない場合はそのまま汎用版を使う。
+                    if (log) {
+                        log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP, _T("kfm: AMD解析の実行幅%dを確認できないため汎用版を使用します。\n"), amdSg);
+                    }
+                    return program;
+                }
+                if (log) {
+                    log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP, _T("kfm: AMD解析のビルドに失敗したため汎用版を再ビルドします。\n"));
+                }
+                return cl->buildResource(KFM_RESOURCE_NAMES[KFM_PROG_ANALYZE], _T("EXE_DATA"), baseOptions);
+            }));
+            continue;
         }
         if (i == KFM_PROG_UCF && programOptions != options) {
             m_programs[i].set(m_cl->threadPool()->enqueue([
@@ -4762,6 +4792,8 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
     if (!m_programs[KFM_PROG_ANALYZE].get()) {
         return RGY_ERR_INVALID_CALL;
     }
+    // 上のget()で非同期ビルドの完了を待った後に、そのビルドの検証結果を参照する。
+    const int amdSg = m_analyzeAmdSg ? *m_analyzeAmdSg : 0;
     if (std::find_if(m_pendingFMCounts.begin(), m_pendingFMCounts.end(), [cycle](const KfmPendingFMCount& pending) {
         return pending.cycle == cycle;
     }) != m_pendingFMCounts.end()) {
@@ -4901,12 +4933,12 @@ RGY_ERR RGYFilterKfm::submitFMCounts(int cycle, bool drain, RGYOpenCLQueue &queu
                 && RGY_CSP_BIT_DEPTH[prevSrc0.csp] == 8
                 && pixelStep == 1 && pixelOffset == 0
                 && (curSrc0.pitch[0] & 3) == 0;
-            const bool useAnalyzeAmdSg = useFusedFMCount && !useAnalyzeSg16 && (m_analyzeAmdSg == 32 || m_analyzeAmdSg == 64)
+            const bool useAnalyzeAmdSg = useFusedFMCount && !useAnalyzeSg16 && amdSg > 0
                 && RGY_CSP_BIT_DEPTH[prevSrc0.csp] == 8
                 && pixelStep == 1 && pixelOffset == 0
                 && (curSrc0.pitch[0] & 3) == 0;
-            const int amdLocalX = m_analyzeAmdSg;
-            const int amdLocalY = (m_analyzeAmdSg > 0) ? (128 / m_analyzeAmdSg) : 4;
+            const int amdLocalX = amdSg;
+            const int amdLocalY = (amdSg > 0) ? (128 / amdSg) : 4;
             RGYWorkSize countLocal = useAnalyzeSg16
                 ? RGYWorkSize(16, 8)
                 : (useAnalyzeAmdSg ? RGYWorkSize(amdLocalX, amdLocalY) : RGYWorkSize(32, 8));
