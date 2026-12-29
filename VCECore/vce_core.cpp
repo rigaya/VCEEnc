@@ -1519,6 +1519,10 @@ RGY_ERR VCECore::initFilters(VCEParam *inputParam) {
         param->frameOut = inputFrame;
         param->frameOut.csp = normalizedToOpenCL ? getOpenCLFilterCsp(targetCsp) : targetCsp;
         param->frameOut.bitdepth = normalizedToOpenCL ? RGY_CSP_BIT_DEPTH[param->frameOut.csp] : targetBitdepth;
+        // OpenCLブロックの出口で上位詰めの出力を指定精度に丸める。
+        if (!normalizedToOpenCL && cspShiftUsed(targetCsp) && targetBitdepth > 0) {
+            param->outShift = std::max(0, RGY_CSP_BIT_DEPTH[targetCsp] - targetBitdepth);
+        }
         if (applyInputCrop && inputCrop) {
             param->crop = *inputCrop;
             inputCrop = nullptr;
