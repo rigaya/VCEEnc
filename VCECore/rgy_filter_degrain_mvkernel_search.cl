@@ -2795,6 +2795,17 @@ static inline uint degrain_motion_search_amd_sad_u4_acc(const uint4 src4, const 
 #endif
 }
 
+static inline uint degrain_motion_search_amd_load_src_word4_clamp(
+    const __global uchar *row,
+    const int width,
+    const int bx) {
+    return as_uint((uchar4)(
+        row[clamp(bx + 0, 0, width - 1)],
+        row[clamp(bx + 1, 0, width - 1)],
+        row[clamp(bx + 2, 0, width - 1)],
+        row[clamp(bx + 3, 0, width - 1)]));
+}
+
 static inline uint4 degrain_motion_search_amd_load_src_row16_clamp(
     __global const uchar *plane,
     const int pitch,
@@ -2804,17 +2815,22 @@ static inline uint4 degrain_motion_search_amd_load_src_row16_clamp(
     const int y) {
     const int cy = clamp(y, 0, height - 1);
     const __global uchar *row = plane + cy * pitch;
-    uint w[4];
-    __attribute__((opencl_unroll_hint(1)))
-    for (int i = 0; i < 4; i++) {
-        const int bx = baseX + i * 4;
-        w[i] = as_uint((uchar4)(
-            row[clamp(bx + 0, 0, width - 1)],
-            row[clamp(bx + 1, 0, width - 1)],
-            row[clamp(bx + 2, 0, width - 1)],
-            row[clamp(bx + 3, 0, width - 1)]));
-    }
-    return (uint4)(w[0], w[1], w[2], w[3]);
+    return (uint4)(
+        degrain_motion_search_amd_load_src_word4_clamp(row, width, baseX + 0),
+        degrain_motion_search_amd_load_src_word4_clamp(row, width, baseX + 4),
+        degrain_motion_search_amd_load_src_word4_clamp(row, width, baseX + 8),
+        degrain_motion_search_amd_load_src_word4_clamp(row, width, baseX + 12));
+}
+
+static inline uint degrain_motion_search_amd_load_ref_word4_mirror(
+    const __global uchar *row,
+    const int width,
+    const int bx) {
+    return as_uint((uchar4)(
+        row[degrain_mirror_coord(bx + 0, width)],
+        row[degrain_mirror_coord(bx + 1, width)],
+        row[degrain_mirror_coord(bx + 2, width)],
+        row[degrain_mirror_coord(bx + 3, width)]));
 }
 
 // 参照フレームの端ブロックは元実装(degrain_pixel_load_mirror)と同じミラー境界で16画素を読む。
@@ -2827,17 +2843,11 @@ static inline uint4 degrain_motion_search_amd_load_ref_row16_mirror(
     const int y) {
     const int ry = degrain_mirror_coord(y, height);
     const __global uchar *row = plane + ry * pitch;
-    uint w[4];
-    __attribute__((opencl_unroll_hint(1)))
-    for (int i = 0; i < 4; i++) {
-        const int bx = baseX + i * 4;
-        w[i] = as_uint((uchar4)(
-            row[degrain_mirror_coord(bx + 0, width)],
-            row[degrain_mirror_coord(bx + 1, width)],
-            row[degrain_mirror_coord(bx + 2, width)],
-            row[degrain_mirror_coord(bx + 3, width)]));
-    }
-    return (uint4)(w[0], w[1], w[2], w[3]);
+    return (uint4)(
+        degrain_motion_search_amd_load_ref_word4_mirror(row, width, baseX + 0),
+        degrain_motion_search_amd_load_ref_word4_mirror(row, width, baseX + 4),
+        degrain_motion_search_amd_load_ref_word4_mirror(row, width, baseX + 8),
+        degrain_motion_search_amd_load_ref_word4_mirror(row, width, baseX + 12));
 }
 
 static inline void degrain_motion_search_amd_load_src_reg(
@@ -2879,13 +2889,10 @@ static inline void degrain_motion_search_amd_load_src_reg(
 }
 
 static inline void degrain_motion_search_amd_accum_flat_u4(const uint4 v4, uint *partialSum, uint *partialSumSq) {
+    *partialSum = degrain_motion_search_amd_sad_u4_acc(v4, (uint4)0u, *partialSum);
     const uchar16 v = as_uchar16(v4);
     const ushort8 lo = convert_ushort8(v.lo);
     const ushort8 hi = convert_ushort8(v.hi);
-    const ushort8 s8 = lo + hi;
-    const ushort4 s4 = s8.lo + s8.hi;
-    const ushort2 s2 = s4.lo + s4.hi;
-    *partialSum += (uint)s2.x + (uint)s2.y;
     const uint4 sqLo = convert_uint4(lo.lo * lo.lo) + convert_uint4(lo.hi * lo.hi);
     const uint4 sqHi = convert_uint4(hi.lo * hi.lo) + convert_uint4(hi.hi * hi.hi);
     const uint4 sq4 = sqLo + sqHi;
@@ -3023,6 +3030,8 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_amd_r
     const uint4 s1,
     __global const uchar *referencePlane,
     __local const degrain_motion_search_search_context_t *context,
+    __local uint4 (*refW)[2],
+    __local uint (*refTail)[2],
     degrain_motion_search_candidate_cost_t best,
     const int offsetCount,
     const int pitch,
@@ -3069,51 +3078,69 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_amd_r
         const uint rShift = 32u - bitShift;
         const __global uchar *refBaseAligned = referencePlane + rowAlignedX4;
 
+        // 参照行(34行または36行)をSLMへ1度だけ展開し、3回重複していたグローバル読込とシフト演算を約1/3へ削減する。
+        const int numRows = 32 + (radius << 1);
+        const int startY = refBaseY - radius;
+        for (int r = y0; r < numRows; r += (DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE >> 1)) {
+            uint4 rw;
+            uint rtail;
+            degrain_motion_search_amd_load_ref20(refBaseAligned + (startY + r) * pitch, bitShift, rShift, lane, laneHalf, &rw, &rtail);
+            refW[r][laneHalf] = rw;
+            refTail[r][laneHalf] = rtail;
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
         uint sad0 = 0u, sad1 = 0u, sad2 = 0u, sad3 = 0u, sad4 = 0u, sad5 = 0u, sad6 = 0u, sad7 = 0u;
 #if DEGRAIN_MOTION_SEARCH_SUBGROUP_SIZE == 32
         // Wave32では前後半16行をループで処理し、コード展開量とVGPR圧・コンパイル時間を抑える。
         __attribute__((opencl_unroll_hint(1)))
         for (int halfIdx = 0; halfIdx < 2; halfIdx++) {
             const uint4 sCur = (halfIdx == 0) ? s0 : s1;
-            const int rowY = refBaseY + y0 + (halfIdx << 4);
+            const int ry = y0 + (halfIdx << 4);
 #else
         {
             const uint4 sCur = s0;
-            const int rowY = refBaseY + y0;
+            const int ry = y0;
 #endif
-            uint4 w;
-            uint tail;
             if (offsetCount == 6) {
-                // hex6: (-1,-2),(+1,-2),(-2,0),(+2,0),(-1,+2),(+1,+2) の3行分を参照共有で同時評価。
-                degrain_motion_search_amd_load_ref20(refBaseAligned + (rowY - 2) * pitch, bitShift, rShift, lane, laneHalf, &w, &tail);
-                sad0 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r1(w, tail), sad0);
-                sad1 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r3(w, tail), sad1);
-                degrain_motion_search_amd_load_ref20(refBaseAligned + rowY * pitch, bitShift, rShift, lane, laneHalf, &w, &tail);
-                sad2 = degrain_motion_search_amd_sad_u4_acc(sCur, w, sad2);
-                sad3 = degrain_motion_search_amd_sad_u4_acc(sCur, (uint4)(w.y, w.z, w.w, tail), sad3);
-                degrain_motion_search_amd_load_ref20(refBaseAligned + (rowY + 2) * pitch, bitShift, rShift, lane, laneHalf, &w, &tail);
-                sad4 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r1(w, tail), sad4);
-                sad5 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r3(w, tail), sad5);
+                // hex6: (-1,-2),(+1,-2),(-2,0),(+2,0),(-1,+2),(+1,+2) の3行分をSLMキャッシュから同時評価。
+                const uint4 w0 = refW[ry + 0][laneHalf]; const uint t0 = refTail[ry + 0][laneHalf];
+                sad0 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r1(w0, t0), sad0);
+                sad1 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r3(w0, t0), sad1);
+                const uint4 w1 = refW[ry + 2][laneHalf]; const uint t1 = refTail[ry + 2][laneHalf];
+                sad2 = degrain_motion_search_amd_sad_u4_acc(sCur, w1, sad2);
+                sad3 = degrain_motion_search_amd_sad_u4_acc(sCur, (uint4)(w1.y, w1.z, w1.w, t1), sad3);
+                const uint4 w2 = refW[ry + 4][laneHalf]; const uint t2 = refTail[ry + 4][laneHalf];
+                sad4 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r1(w2, t2), sad4);
+                sad5 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r3(w2, t2), sad5);
             } else {
-                // square8: 周囲8点 (-1..+1, -1..+1) を3行ロードで同時評価。
-                degrain_motion_search_amd_load_ref20(refBaseAligned + (rowY - 1) * pitch, bitShift, rShift, lane, laneHalf, &w, &tail);
-                sad0 = degrain_motion_search_amd_sad_u4_acc(sCur, w, sad0);
-                sad1 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r1(w, tail), sad1);
-                sad2 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r2(w, tail), sad2);
-                degrain_motion_search_amd_load_ref20(refBaseAligned + rowY * pitch, bitShift, rShift, lane, laneHalf, &w, &tail);
-                sad3 = degrain_motion_search_amd_sad_u4_acc(sCur, w, sad3);
-                sad4 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r2(w, tail), sad4);
-                degrain_motion_search_amd_load_ref20(refBaseAligned + (rowY + 1) * pitch, bitShift, rShift, lane, laneHalf, &w, &tail);
-                sad5 = degrain_motion_search_amd_sad_u4_acc(sCur, w, sad5);
-                sad6 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r1(w, tail), sad6);
-                sad7 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r2(w, tail), sad7);
+                // square8: 周囲8点 (-1..+1, -1..+1) をSLMキャッシュから同時評価。
+                const uint4 w0 = refW[ry + 0][laneHalf]; const uint t0 = refTail[ry + 0][laneHalf];
+                sad0 = degrain_motion_search_amd_sad_u4_acc(sCur, w0, sad0);
+                sad1 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r1(w0, t0), sad1);
+                sad2 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r2(w0, t0), sad2);
+                const uint4 w1 = refW[ry + 1][laneHalf]; const uint t1 = refTail[ry + 1][laneHalf];
+                sad3 = degrain_motion_search_amd_sad_u4_acc(sCur, w1, sad3);
+                sad4 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r2(w1, t1), sad4);
+                const uint4 w2 = refW[ry + 2][laneHalf]; const uint t2 = refTail[ry + 2][laneHalf];
+                sad5 = degrain_motion_search_amd_sad_u4_acc(sCur, w2, sad5);
+                sad6 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r1(w2, t2), sad6);
+                sad7 = degrain_motion_search_amd_sad_u4_acc(sCur, degrain_motion_search_amd_shift_r2(w2, t2), sad7);
             }
         }
+        // 後続のrefine呼び出しでSLMを上書きする前に全レーンの読込完了を保証する。
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 32x32 8bitのSAD上限は261120(<2^18)のため、3候補ずつ21bit幅でulongへパックして
+        // sub_group_reduce_add回数を6->2回、8->3回へ削減する。
+        const ulong sum012 = sub_group_reduce_add((ulong)sad0 | ((ulong)sad1 << 21) | ((ulong)sad2 << 42));
+        const ulong sum345 = sub_group_reduce_add((ulong)sad3 | ((ulong)sad4 << 21) | ((ulong)sad5 << 42));
+        const ulong sum67  = (offsetCount == 8) ? sub_group_reduce_add((ulong)sad6 | ((ulong)sad7 << 21)) : 0ul;
 
         degrain_motion_search_candidate_cost_t lowest = degrain_motion_search_make_candidate_cost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
-        #define DEGRAIN_AMD_CHECK_REFINE_CAND(IDX, SAD_VAR) \
+        #define DEGRAIN_AMD_CHECK_REFINE_CAND(IDX, TOTAL_SAD) \
             do { \
-                const uint _totalSad = sub_group_reduce_add((SAD_VAR)); \
+                const uint _totalSad = (TOTAL_SAD); \
                 if ((validMask & (1u << (IDX))) != 0u) { \
                     const int2 _off = (offsetCount == 6) ? degrain_motion_search_refine_wide6_offset((IDX)) : degrain_motion_search_refine_square_offset((IDX)); \
                     const uint _mc = (offsetCount == 6) \
@@ -3127,15 +3154,15 @@ static inline degrain_motion_search_candidate_cost_t degrain_motion_search_amd_r
                     } \
                 } \
             } while (0)
-        DEGRAIN_AMD_CHECK_REFINE_CAND(0, sad0);
-        DEGRAIN_AMD_CHECK_REFINE_CAND(1, sad1);
-        DEGRAIN_AMD_CHECK_REFINE_CAND(2, sad2);
-        DEGRAIN_AMD_CHECK_REFINE_CAND(3, sad3);
-        DEGRAIN_AMD_CHECK_REFINE_CAND(4, sad4);
-        DEGRAIN_AMD_CHECK_REFINE_CAND(5, sad5);
+        DEGRAIN_AMD_CHECK_REFINE_CAND(0, (uint)(sum012 & 0x1FFFFFul));
+        DEGRAIN_AMD_CHECK_REFINE_CAND(1, (uint)((sum012 >> 21) & 0x1FFFFFul));
+        DEGRAIN_AMD_CHECK_REFINE_CAND(2, (uint)((sum012 >> 42) & 0x1FFFFFul));
+        DEGRAIN_AMD_CHECK_REFINE_CAND(3, (uint)(sum345 & 0x1FFFFFul));
+        DEGRAIN_AMD_CHECK_REFINE_CAND(4, (uint)((sum345 >> 21) & 0x1FFFFFul));
+        DEGRAIN_AMD_CHECK_REFINE_CAND(5, (uint)((sum345 >> 42) & 0x1FFFFFul));
         if (offsetCount == 8) {
-            DEGRAIN_AMD_CHECK_REFINE_CAND(6, sad6);
-            DEGRAIN_AMD_CHECK_REFINE_CAND(7, sad7);
+            DEGRAIN_AMD_CHECK_REFINE_CAND(6, (uint)(sum67 & 0x1FFFFFul));
+            DEGRAIN_AMD_CHECK_REFINE_CAND(7, (uint)((sum67 >> 21) & 0x1FFFFFul));
         }
         #undef DEGRAIN_AMD_CHECK_REFINE_CAND
         return degrain_motion_search_candidate_cost_prefers(lowest, best) ? lowest : best;
@@ -3191,6 +3218,10 @@ __kernel void kernel_degrain_mv_search_sgblock(
     const int step) {
 #if !DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC && !DEGRAIN_MOTION_SEARCH_SGBLOCK_AMD_REG_SRC
     __local TypePixel sourceBlockPixelsAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS][DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE] __attribute__((aligned(16)));
+#endif
+#if DEGRAIN_MOTION_SEARCH_SGBLOCK_AMD_REG_SRC
+    __local uint4 amdRefWAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS][36][2];
+    __local uint amdRefTailAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS][36][2];
 #endif
     __local degrain_motion_search_search_context_t contextAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS];
 
@@ -3381,11 +3412,13 @@ __kernel void kernel_degrain_mv_search_sgblock(
     if (!skipFullSearch) {
 #if DEGRAIN_SEARCH_PARAM >= 2
         best = degrain_motion_search_amd_refine_reg(
-            s0, s1, referencePlane, context, best, 6, pitch, kernelWidth, kernelHeight,
+            s0, s1, referencePlane, context, amdRefWAll[subgroupId], amdRefTailAll[subgroupId],
+            best, 6, pitch, kernelWidth, kernelHeight,
             blockGridX, blockGridY, kernelStep, lane);
 #endif
         best = degrain_motion_search_amd_refine_reg(
-            s0, s1, referencePlane, context, best, 8, pitch, kernelWidth, kernelHeight,
+            s0, s1, referencePlane, context, amdRefWAll[subgroupId], amdRefTailAll[subgroupId],
+            best, 8, pitch, kernelWidth, kernelHeight,
             blockGridX, blockGridY, kernelStep, lane);
     }
 
@@ -3757,6 +3790,10 @@ __kernel void kernel_degrain_mv_spatial_refine_sgblock(
 #if !DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC && !DEGRAIN_MOTION_SEARCH_SGBLOCK_AMD_REG_SRC
     __local TypePixel sourceBlockPixelsAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS][DEGRAIN_BLK_SIZE * DEGRAIN_BLK_SIZE] __attribute__((aligned(16)));
 #endif
+#if DEGRAIN_MOTION_SEARCH_SGBLOCK_AMD_REG_SRC
+    __local uint4 amdRefWAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS][36][2];
+    __local uint amdRefTailAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS][36][2];
+#endif
     __local degrain_motion_search_search_context_t contextAll[DEGRAIN_MOTION_SEARCH_SGBLOCK_MAX_BLOCKS];
 #if DEGRAIN_MOTION_SEARCH_SGBLOCK_REG_SRC || DEGRAIN_MOTION_SEARCH_SGBLOCK_AMD_REG_SRC
     // 5候補とそのSADはサブグループ内で一様なためSLMへ置き、private配列によるスピルを完全に解消する。
@@ -4016,7 +4053,8 @@ __kernel void kernel_degrain_mv_spatial_refine_sgblock(
     }
 
     best = degrain_motion_search_amd_refine_reg(
-        s0, s1, referencePlane, context, best, 8, pitch, kernelWidth, kernelHeight,
+        s0, s1, referencePlane, context, amdRefWAll[subgroupId], amdRefTailAll[subgroupId],
+        best, 8, pitch, kernelWidth, kernelHeight,
         blockGridX, blockGridY, kernelStep, lane);
 
 #if DEGRAIN_MOTION_SEARCH_PASS_FLAT_FLAG
