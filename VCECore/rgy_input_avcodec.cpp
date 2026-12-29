@@ -3831,7 +3831,8 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> RGYInputAvcod
     CheckAndMoveStreamPacketList();
     //音声のみ読み込みの場合はm_encSatusInfoはnullptrなので、nullチェックを行う
 #if !FOR_AUO //auoでここからUpdateDisplay()してしまうと、メインスレッド以外からのGUI更新となり、例外で落ちる
-    if (m_encSatusInfo) {
+    // デマルチプレクサや先読み側から進捗表示を更新しない。ここでのEOFは復号完了よりも早い。
+    if (m_encSatusInfo && !m_Demux.thread.threadInput && !m_prefetchProgress) {
         m_encSatusInfo->UpdateDisplay(100.0);
     }
 #endif
@@ -4422,7 +4423,7 @@ RGY_ERR RGYInputAvcodec::LoadNextFrameInternal(RGYFrame *pSurface) {
         if (got_frame) {
             av_frame_unref(m_Demux.video.frame);
         }
-        m_encSatusInfo->m_sData.frameIn++;
+        readerFrameCount()++;
     } else {
         if (m_Demux.qVideoPkt.size() == 0) {
             //m_Demux.qVideoPkt.size() == 0となるのは、最後まで読み込んだときか、中断した時しかありえない
@@ -4436,6 +4437,10 @@ RGY_ERR RGYInputAvcodec::LoadNextFrameInternal(RGYFrame *pSurface) {
     }
     if (m_Demux.format.inputError != RGY_ERR_NONE) {
         return m_Demux.format.inputError;
+    }
+    if (m_prefetchProgress) {
+        m_prefetchProgress->duration = progressPercent;
+        return RGY_ERR_NONE;
     }
     return m_encSatusInfo->UpdateDisplayByCurrentDuration(progressPercent);
 }

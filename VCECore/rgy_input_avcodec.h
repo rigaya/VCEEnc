@@ -43,6 +43,7 @@
 #include <deque>
 #include <set>
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <cassert>
 
@@ -255,6 +256,7 @@ public:
     }
     //ここまで計算したdurationを返す
     int64_t duration() const {
+        std::lock_guard<std::mutex> lock(m_ptsMutex);
         return m_duration;
     }
     //登録された(ptsの確定していないものを含む)フレーム数を返す
@@ -292,6 +294,8 @@ public:
         return m_streamPtsStatus;
     }
     FramePos findpts(int64_t pts, uint32_t *lastIndex) {
+        // キュー単体の排他では、デマルチプレクサが追加後に行う並べ替えやduration補正を保護できない。
+        std::lock_guard<std::mutex> lock(m_ptsMutex);
         FramePos pos_last = framePosInit();
         for (uint32_t index = *lastIndex + 1; ; index++) {
             FramePos pos = framePosInit();
@@ -327,6 +331,12 @@ public:
     }
     //FramePosを追加し、内部状態を変更する
     void add(const FramePos& pos) {
+        std::lock_guard<std::mutex> lock(m_ptsMutex);
+        addLocked(pos);
+    }
+private:
+    mutable std::mutex m_ptsMutex;
+    void addLocked(const FramePos& pos) {
         m_list.push(pos);
         const int nListSize = (int)m_list.size();
         //自分のフレームのインデックス
@@ -345,6 +355,7 @@ public:
         }
         calcDuration();
     };
+public:
     //pocの一致するフレームの情報のコピーを返す
     FramePos copy(int poc, uint32_t *lastIndex) {
         assert(lastIndex != nullptr);
@@ -388,6 +399,7 @@ public:
     }
     //入力が終了した際に使用し、内部状態を変更する
     void fin(const FramePos& pos, int64_t total_duration) {
+        std::lock_guard<std::mutex> lock(m_ptsMutex);
         m_inputFin = true;
         if (m_streamPtsStatus == RGY_PTS_UNKNOWN) {
             checkPtsStatus();
@@ -400,7 +412,7 @@ public:
             setPoc(i);
         }
         m_nextFixNumIndex = nFrame;
-        add(pos);
+        addLocked(pos);
         m_nextFixNumIndex += m_PAFFRewind;
         m_PAFFRewind = 0;
         m_duration = total_duration;

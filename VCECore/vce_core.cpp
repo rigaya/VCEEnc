@@ -5246,11 +5246,21 @@ RGY_ERR VCECore::initPipeline(VCEParam *prm) {
     if (m_pDecoder) {
         m_pipelineTasks.push_back(std::make_unique<PipelineTaskAMFDecode>(m_pDecoder, m_dev->context(), parallelEncEndPts, 1, m_pFileReader.get(), m_pLog));
     } else {
+#if defined(__linux__)
+        // 停止通知で中断できないパイプ、ネットワーク、スクリプト入力では先読みスレッドを起動しない。
+        const auto readerType = m_pFileReader->GetInputFrameInfo().type;
         const bool enableAsyncInputPrefetch =
-            m_pFileWriterListAudio.empty()
+            (readerType == RGY_INPUT_FMT_RAW || readerType == RGY_INPUT_FMT_Y4M || readerType == RGY_INPUT_FMT_AVSW)
+            && !m_pFileReader->isPipe() && m_pFileReader->seekable()
+            && rgy_file_exists(prm->common.inputFilename)
+            && (prm->common.tcfileIn.empty() || rgy_file_exists(prm->common.tcfileIn))
+            && m_pFileWriterListAudio.empty()
             && !hasFilterForStreams(m_vpFilters)
             && parallelEncEndPts < 0
             && !m_pFileReader->previewWindowEnabled();
+#else
+        const bool enableAsyncInputPrefetch = false;
+#endif
         m_pipelineTasks.push_back(std::make_unique<PipelineTaskInput>(m_dev->context(), parallelEncEndPts, 0, m_pFileReader.get(), m_dev->cl(),
             prm->common.adaptResolution.first, prm->common.adaptResolution.second, m_pLog, enableAsyncInputPrefetch));
     }

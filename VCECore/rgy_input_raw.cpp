@@ -354,15 +354,15 @@ int64_t RGYInputRaw::GetVideoFirstKeyPts() const {
 
 RGY_ERR RGYInputRaw::LoadNextFrameInternal(RGYFrame *pSurface) {
     if ((m_inputVideoInfo.frames > 0
-          &&(int)m_encSatusInfo->m_sData.frameIn >= m_inputVideoInfo.frames)
+          &&(int)readerFrameCount() >= m_inputVideoInfo.frames)
         //m_encSatusInfo->m_nInputFramesがtrimの結果必要なフレーム数を大きく超えたら、エンコードを打ち切る
         //ちょうどのところで打ち切ると他のストリームに影響があるかもしれないので、余分に取得しておく
-        || getVideoTrimMaxFramIdx() < (int)m_encSatusInfo->m_sData.frameIn - TRIM_OVERREAD_FRAMES) {
+        || getVideoTrimMaxFramIdx() < (int)readerFrameCount() - TRIM_OVERREAD_FRAMES) {
         return RGY_ERR_MORE_DATA;
     }
     if (!pSurface) { // 並列エンコードで進捗表示を出すため
-        m_encSatusInfo->m_sData.frameIn++;
-        return m_encSatusInfo->UpdateDisplay();
+        readerFrameCount()++;
+        return m_prefetchProgress ? RGY_ERR_NONE : m_encSatusInfo->UpdateDisplay();
     }
 
     int64_t y4mTimestamp = AV_NOPTS_VALUE;
@@ -512,7 +512,7 @@ RGY_ERR RGYInputRaw::LoadNextFrameInternal(RGYFrame *pSurface) {
         src_uv_pitch, pSurface->pitch(), pSurface->pitch(RGY_PLANE_C), m_inputVideoInfo.srcHeight, m_inputVideoInfo.srcHeight, m_inputVideoInfo.crop.c);
     auto inputFps = rgy_rational<int>(m_inputVideoInfo.fpsN, m_inputVideoInfo.fpsD);
     const auto cfrDuration = rational_rescale(1, getInputTimebase().inv(), inputFps);
-    if (m_timecode && y4mTimestamp != AV_NOPTS_VALUE && m_encSatusInfo->m_sData.frameIn == 0) {
+    if (m_timecode && y4mTimestamp != AV_NOPTS_VALUE && readerFrameCount() == 0) {
         AddMessage(RGY_LOG_WARN, _T("Ignoring y4m Xts timestamps because --tcfile-in is specified.\n"));
     }
     if (y4mTimestamp != AV_NOPTS_VALUE && !m_timecode) {
@@ -521,11 +521,11 @@ RGY_ERR RGYInputRaw::LoadNextFrameInternal(RGYFrame *pSurface) {
         pSurface->setDuration(y4mDuration > 0 ? y4mDuration : cfrDuration);
     } else {
         pSurface->setDuration(cfrDuration);
-        pSurface->setTimestamp(rational_rescale(GetVideoFirstKeyPts() + m_encSatusInfo->m_sData.frameIn, getInputTimebase().inv(), inputFps));
+        pSurface->setTimestamp(rational_rescale(GetVideoFirstKeyPts() + readerFrameCount(), getInputTimebase().inv(), inputFps));
     }
 
-    m_encSatusInfo->m_sData.frameIn++;
-    return m_encSatusInfo->UpdateDisplay();
+    readerFrameCount()++;
+    return m_prefetchProgress ? RGY_ERR_NONE : m_encSatusInfo->UpdateDisplay();
 }
 
 #endif

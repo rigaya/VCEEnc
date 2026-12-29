@@ -33,6 +33,7 @@
 #include <atomic>
 #include <thread>
 #include <utility>
+#include <optional>
 #include "rgy_osdep.h"
 #include "rgy_tchar.h"
 #include "rgy_log.h"
@@ -305,6 +306,23 @@ public:
 
     RGY_ERR LoadNextFrame(RGYFrame *surface);
 
+    // 先読み時はリーダー専用のカウンタを使い、引き渡したフレームの進捗だけをメインスレッドで反映する。
+    struct PrefetchProgress {
+        uint32_t frameIn = 0;
+        std::optional<double> duration;
+    };
+    RGY_ERR loadPrefetchedFrame(RGYFrame *surface, PrefetchProgress& progress) {
+        m_prefetchProgress = &progress;
+        const auto err = LoadNextFrame(surface);
+        m_prefetchProgress = nullptr;
+        return err;
+    }
+    RGY_ERR publishPrefetchProgress(const PrefetchProgress& progress) {
+        m_encSatusInfo->m_sData.frameIn = progress.frameIn;
+        return progress.duration ? m_encSatusInfo->UpdateDisplayByCurrentDuration(*progress.duration) : m_encSatusInfo->UpdateDisplay();
+    }
+    uint32_t inputFrameCount() const { return m_encSatusInfo->m_sData.frameIn; }
+
 #pragma warning(push)
 #pragma warning(disable: 4100)
     //動画ストリームの1フレーム分のデータをbitstreamに追加する (リーダー側のデータは消す)
@@ -480,6 +498,10 @@ protected:
     RGYPreviewWindow m_preview; // --preview-serverの窓の状態。
 
     shared_ptr<EncodeStatus> m_encSatusInfo;
+    PrefetchProgress *m_prefetchProgress = nullptr;
+    uint32_t& readerFrameCount() {
+        return m_prefetchProgress ? m_prefetchProgress->frameIn : m_encSatusInfo->m_sData.frameIn;
+    }
 
     VideoInfo m_inputVideoInfo;
 
