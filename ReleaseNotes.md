@@ -1,5 +1,29 @@
 # VCEEnc Release Notes
 
+## 9.27
+
+- Speed up [--vpp-kfm](./VCEEncC_Options.en.md#--vpp-kfm-param1value1param2value2), [--vpp-rtgmc](./VCEEncC_Options.en.md#--vpp-rtgmc-param1value1), [--vpp-degrain](./VCEEncC_Options.en.md#--vpp-degrain-param1value1), and [--vpp-nnedi](./VCEEncC_Options.en.md#--vpp-nnedi-param1value1param2value2).
+- Speed up encoding by prefetching OpenCL input and submitting surfaces to AMF asynchronously.
+- Speed up OpenCL Spline, Lanczos, and Gauss resize. ([--vpp-resize](./VCEEncC_Options.en.md#--vpp-resize-string))
+- Fix combing remaining in [--vpp-kfm](./VCEEncC_Options.en.md#--vpp-kfm-param1value1param2value2) 60p output due to a still-frame detection mismatch.
+- Fix KFM AMD analysis dropping the last 16 Wave32 lanes from the reduction. ([--vpp-kfm](./VCEEncC_Options.en.md#--vpp-kfm-param1value1param2value2))
+- Fix NNEDI candidate counting leaving the last Wave32 pixels unprocessed on Radeon. ([--vpp-nnedi](./VCEEncC_Options.en.md#--vpp-nnedi-param1value1param2value2))
+- Fix [--vpp-stab](./VCEEncC_Options.en.md#--vpp-stab-param1value1param2value2) correction direction and scene-cut detection, and run motion estimation through correction on the GPU. ( QSVEnc#357 )
+- Round OpenCL output to the specified bit depth, and match luma and chroma rounding in P010 raw output. ([--output-depth](./VCEEncC_Options.en.md#--output-depth-int)) ( QSVEnc#358 )
+- Fix audio or subtitles being dropped on short videos when the output thread is delayed. ( QSVEnc#360 )
+- Reflect mux failures during shutdown in the exit code. ( QSVEnc#360 )
+- Fix HDR10+ metadata being lost or shifted with denoise, frame drop, deinterlace, IVTC, and KFM. ([--dhdr10-info copy](./VCEEncC_Options.en.md#--dhdr10-info-copy-hevc-av1)) ( QSVEnc#352 )
+- Support multiple HEVC SEI messages and temporal layers, and copy HDR10+ separately from captions. ([--dhdr10-info copy](./VCEEncC_Options.en.md#--dhdr10-info-copy-hevc-av1)) ( QSVEnc#353 )
+- Recognize HDR10+ version 0 on AV1 input/output, and prevent double T.35 headers. ([--dhdr10-info copy](./VCEEncC_Options.en.md#--dhdr10-info-copy-hevc-av1)) ( QSVEnc#353 )
+- Limit OpenCL plane copy to the cropped region, preventing writes into the next line. ([--crop](./VCEEncC_Options.en.md#--crop-intintintint)) ( QSVEnc#350 )
+- Fix color conversion at the end of each line and rounding. ( QSVEnc#351 )
+- Fix OpenCL Lanczos downscale losing the center pixel weight. ([--vpp-resize](./VCEEncC_Options.en.md#--vpp-resize-string))
+- Keep NV12 and P010 UV pitch for raw and shared-memory input. ([--raw](./VCEEncC_Options.en.md#--raw))
+- Detect AMF initialization exceptions and output stalls, and treat a container with no video as an error.
+- Search the AMF runtime from the driver locations of the target GPU.
+- On Linux, load libvsscript.so when the traditional VapourSynth library name is missing. ([--vpy](./VCEEncC_Options.en.md#--vpy))
+- Fix a prefetch surface race and detect stalls while waiting for the AMF input queue.
+
 ## 9.26
 
 - Add [--vpp-mosquitonr](./VCEEncC_Options.en.md#--vpp-mosquitonr-param1value1param2value2) to reduce mosquito noise around edges.
