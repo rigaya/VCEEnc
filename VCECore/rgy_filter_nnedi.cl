@@ -879,7 +879,7 @@ __kernel void kernel_nnedi_prescreen_cubic(
     // タイル+haloを1回のbarrierでSLMへキャッシュする (stride +5でバンク競合回避)。
     __local uint refTile[NNEDI_TILE_ROWS + 3][NNEDI_TILE_GROUPS_X + 5];
 #endif
-#if NNEDI_INTEL_SUBGROUP || NNEDI_KHR_SUBGROUP
+#if NNEDI_INTEL_SUBGROUP
     __local int candidateCount[64];
 #else
     __local int candidateCount[NNEDI_PRE_THREADS];
@@ -996,21 +996,9 @@ __kernel void kernel_nnedi_prescreen_cubic(
             numblocks[bid] = total;
         }
     }
-#elif NNEDI_KHR_SUBGROUP
-    const int sgSum = sub_group_reduce_add(num);
-    if (get_sub_group_local_id() == 0u) {
-        candidateCount[get_sub_group_id()] = sgSum;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (tid == 0) {
-        const uint numSg = get_num_sub_groups();
-        int total = 0;
-        for (uint i = 0u; i < numSg; i++) {
-            total += candidateCount[i];
-        }
-        numblocks[bid] = total;
-    }
 #else
+    // RX 9060 XTではsub_group_reduce_addの結果を先頭レーンだけで使うと後半16レーンが欠落し、
+    // 補間対象の画素が未処理になるため、候補数はワークグループ全体で集計する。
     candidateCount[tid] = num;
     barrier(CLK_LOCAL_MEM_FENCE);
     for (int stride = NNEDI_PRE_THREADS >> 1; stride > 0; stride >>= 1) {
