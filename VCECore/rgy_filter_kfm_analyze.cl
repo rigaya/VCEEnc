@@ -811,7 +811,7 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean_sg16(
 // AMD GPU (Wave32/Wave64) 向け高速版:
 // 1) short4 x 24本の差分演算をネイティブ1命令のv_sad_u8(またはamd_sad) + uint1本へ置き換え、VGPRを劇的削減
 // 2) 縦2ブロック(12行)を連続処理して重複4行のグローバル読込(-25%)を削減
-// 3) 横隣接列の共有にds_bpermute(非対応環境はSLM+sub_group_barrier)を使い、集計もsub_group_reduce_addで圧縮
+// 3) 横隣接列の共有にds_bpermute(非対応環境はSLM+sub_group_barrier)を使い、集計はSLMで行う
 static inline uint kfm_analyze_amd_sad_u8(const uint a, const uint b, const uint acc) {
 #if __has_builtin(__builtin_amdgcn_sad_u8)
     return __builtin_amdgcn_sad_u8(a, b, acc);
@@ -1071,24 +1071,24 @@ __kernel void kernel_kfm_analyze_count_cmflags_clean_amd(
         pack1 += (uint)(v1.y >= threshM) | ((uint)(v1.x >= threshS) << 10) | ((uint)(v1.x >= threshLS) << 20);
     }
 
-    // 1WG最大248(Wave32)または252(Wave64)ブロック(<1024)のため10bit x 3パックが桁溢れなく収まる。
-    const uint sg0 = sub_group_reduce_add(pack0);
-    const uint sg1 = sub_group_reduce_add(pack1);
-    __local uint lpack0[KFM_ANALYZE_AMD_LOCAL_Y];
-    __local uint lpack1[KFM_ANALYZE_AMD_LOCAL_Y];
-    if (lx == 0) {
-        lpack0[ly] = sg0;
-        lpack1[ly] = sg1;
+    // RX 9060 XTではsub_group_reduce_addの結果を先頭レーンだけで使うと、
+    // 後半16レーンの値が欠落するため、128スレッド分を共有メモリで集計する。
+    __local uint2 partial[128];
+    const int id = ly * KFM_ANALYZE_AMD_SG + lx;
+    partial[id] = (uint2)(pack0, pack1);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (id < 32) {
+        partial[id] += partial[id + 32] + partial[id + 64] + partial[id + 96];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    if (ly == 0 && lx == 0) {
+    if (id == 0) {
         uint total0 = 0u;
         uint total1 = 0u;
         #pragma unroll
-        for (int i = 0; i < KFM_ANALYZE_AMD_LOCAL_Y; i++) {
-            total0 += lpack0[i];
-            total1 += lpack1[i];
+        for (int i = 0; i < 32; i++) {
+            total0 += partial[i].x;
+            total1 += partial[i].y;
         }
         dst += dstOffset;
         const int idx0 = (countParity == 0) ? 1 : 0;
