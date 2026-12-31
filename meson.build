@@ -640,6 +640,7 @@ vcecore_sources = files(
   'VCECore/rgy_filter_colorspace.cpp',
   'VCECore/rgy_filter_crop.cpp',
   'VCECore/rgy_filter_crop_selftest.cpp',
+  'VCECore/rgy_filter_crop_selftest_common.cpp',
   'VCECore/rgy_filter_convolution3d.cpp',
   'VCECore/rgy_filter_curves.cpp',
   'VCECore/rgy_filter_deband.cpp',
