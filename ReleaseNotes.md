@@ -10,11 +10,11 @@
 - Fix NNEDI candidate counting leaving the last Wave32 pixels unprocessed on Radeon. ([--vpp-nnedi](./VCEEncC_Options.en.md#--vpp-nnedi-param1value1param2value2))
 - Fix [--vpp-stab](./VCEEncC_Options.en.md#--vpp-stab-param1value1param2value2) correction direction and scene-cut detection, and run motion estimation through correction on the GPU. ( QSVEnc#357 )
 - Round OpenCL output to the specified bit depth, and match luma and chroma rounding in P010 raw output. ([--output-depth](./VCEEncC_Options.en.md#--output-depth-int)) ( QSVEnc#358 )
-- Fix audio or subtitles being dropped on short videos when the output thread is delayed. ( QSVEnc#360 )
+- Fix audio or subtitles being dropped on short videos when the output thread is delayed. ( QSVEnc#360 ) by @teaching-droid
 - Reflect mux failures during shutdown in the exit code. ( QSVEnc#360 )
 - Fix HDR10+ metadata being lost or shifted with denoise, frame drop, deinterlace, IVTC, and KFM. ([--dhdr10-info copy](./VCEEncC_Options.en.md#--dhdr10-info-copy-hevc-av1)) ( QSVEnc#352 )
-- Support multiple HEVC SEI messages and temporal layers, and copy HDR10+ separately from captions. ([--dhdr10-info copy](./VCEEncC_Options.en.md#--dhdr10-info-copy-hevc-av1)) ( QSVEnc#353 )
-- Recognize HDR10+ version 0 on AV1 input/output, and prevent double T.35 headers. ([--dhdr10-info copy](./VCEEncC_Options.en.md#--dhdr10-info-copy-hevc-av1)) ( QSVEnc#353 )
+- Support multiple HEVC SEI messages and temporal layers, and copy HDR10+ separately from captions. ([--dhdr10-info copy](./VCEEncC_Options.en.md#--dhdr10-info-copy-hevc-av1)) ( QSVEnc#353 ) by @teaching-droid
+- Recognize HDR10+ version 0 on AV1 input/output, and prevent double T.35 headers. ([--dhdr10-info copy](./VCEEncC_Options.en.md#--dhdr10-info-copy-hevc-av1)) ( QSVEnc#353 ) by @teaching-droid
 - Limit OpenCL plane copy to the cropped region, preventing writes into the next line. ([--crop](./VCEEncC_Options.en.md#--crop-intintintint)) ( QSVEnc#350 )
 - Fix color conversion at the end of each line and rounding. ( QSVEnc#351 )
 - Fix OpenCL Lanczos downscale losing the center pixel weight. ([--vpp-resize](./VCEEncC_Options.en.md#--vpp-resize-string))
